@@ -919,7 +919,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(input_style)
-                .title("Project Path (Tab: Autocomplete, Down: Switch Panel, Enter: Open)"),
+                .title("Project Path (3) — Ctrl+Space: Autocomplete, Enter: Open"),
         ),
         chunks[1],
     );
@@ -1021,7 +1021,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
         ))
     } else {
         Line::from(
-            " Tab: Switch Panel (PathInput/Recent/Browse)  •  Browse: Enter=Open/CD, Backspace=Up  •  Ctrl+N: Init here",
+            " Tab/Shift+Tab: Switch Panel  •  Arrows: Move/Browse (Left=Up, Right=In)  •  Enter: Open  •  Ctrl+N: Init here",
         )
     };
     frame.render_widget(

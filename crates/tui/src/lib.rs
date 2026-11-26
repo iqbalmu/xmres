@@ -1032,13 +1032,10 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
 
             match *view {
                 PickerView::PathInput => match key.code {
-                    KeyCode::Tab => autocomplete_path(path_input),
-                    KeyCode::BackTab | KeyCode::Down => {
-                        *view = if recent.is_empty() {
-                            PickerView::Browse
-                        } else {
-                            PickerView::Recent
-                        };
+                    KeyCode::Tab => *view = PickerView::Recent,
+                    KeyCode::BackTab => *view = PickerView::Browse,
+                    KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        autocomplete_path(path_input);
                     }
                     KeyCode::Enter => {
                         let chosen = PathBuf::from(path_input.as_str().trim());
@@ -1058,10 +1055,11 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 },
                 PickerView::Recent => match key.code {
                     KeyCode::Char('q') => state.should_quit = true,
-                    KeyCode::Char('1') => *view = PickerView::Recent,
-                    KeyCode::Char('2') | KeyCode::Right => *view = PickerView::Browse,
                     KeyCode::Tab => *view = PickerView::Browse,
                     KeyCode::BackTab => *view = PickerView::PathInput,
+                    KeyCode::Char('1') => *view = PickerView::Recent,
+                    KeyCode::Char('2') => *view = PickerView::Browse,
+                    KeyCode::Char('3') => *view = PickerView::PathInput,
                     KeyCode::Up | KeyCode::Char('k') => {
                         *recent_selected = recent_selected.saturating_sub(1);
                     }
@@ -1088,9 +1086,11 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 },
                 PickerView::Browse => match key.code {
                     KeyCode::Char('q') => state.should_quit = true,
-                    KeyCode::Char('1') => *view = PickerView::Recent,
                     KeyCode::Tab => *view = PickerView::PathInput,
                     KeyCode::BackTab => *view = PickerView::Recent,
+                    KeyCode::Char('1') => *view = PickerView::Recent,
+                    KeyCode::Char('2') => *view = PickerView::Browse,
+                    KeyCode::Char('3') => *view = PickerView::PathInput,
                     KeyCode::Up | KeyCode::Char('k') => {
                         *dir_selected = dir_selected.saturating_sub(1);
                     }
