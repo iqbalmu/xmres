@@ -17,7 +17,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use xmres_core::{Collection, ExecutionResult, RequestSpec, VariableContext};
+use xmres_core::{
+    Collection, ExecutionResult, RequestSpec, VariableContext, testing::evaluate_assertions,
+};
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
 use xmres_storage::{ProjectStore, history::HistoryStore};
@@ -467,10 +469,12 @@ fn execute_action(
 
             let client = client.clone();
             let timeout_ms = state.project.timeout_ms;
+            let tests = state.current_request.tests.clone();
             let tx = tx.clone();
 
             tokio::spawn(async move {
-                let result = client.execute(&resolved, timeout_ms, cancel).await;
+                let mut result = client.execute(&resolved, timeout_ms, cancel).await;
+                result.assertions = evaluate_assertions(&tests, result.response.as_ref());
                 let _ = tx.send(AsyncEvent::RequestFinished {
                     result,
                     secrets: resolved_secrets,

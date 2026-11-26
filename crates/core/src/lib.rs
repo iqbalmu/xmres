@@ -3,6 +3,8 @@
 pub mod curl;
 pub mod error;
 pub mod model;
+pub mod openapi;
+pub mod testing;
 pub mod variables;
 
 pub use error::{CoreError, Result};
