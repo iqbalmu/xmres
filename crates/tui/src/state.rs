@@ -1,31 +1,18 @@
+use std::path::PathBuf;
+
 use xmres_core::{
     AuthConfig, Collection, Environment, ExecutionResult, KeyValue, ProjectConfig, RequestBody,
     RequestSpec,
 };
+use xmres_storage::recent::RecentProject;
+
+use crate::text_edit::TextBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
     Collections,
     Request,
     Response,
-}
-
-impl FocusPane {
-    pub fn next(self) -> Self {
-        match self {
-            FocusPane::Collections => FocusPane::Request,
-            FocusPane::Request => FocusPane::Response,
-            FocusPane::Response => FocusPane::Collections,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            FocusPane::Collections => FocusPane::Response,
-            FocusPane::Request => FocusPane::Collections,
-            FocusPane::Response => FocusPane::Request,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,49 +113,91 @@ pub struct CollectionEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
+    OpenProject,
     SendRequest,
     CancelRequest,
     NewRequest,
     SaveRequest,
+    RenameRequest,
+    DeleteRequest,
     CycleEnvironment,
     OpenExternalEditor,
     ShowCurl,
+    ShowHelp,
     Quit,
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 8] = [
-        (PaletteAction::SendRequest, "Send Request (r / Ctrl+Enter)"),
+    pub const ALL: [(PaletteAction, &'static str); 12] = [
+        (PaletteAction::OpenProject, "Open / Init Project (o)"),
+        (PaletteAction::SendRequest, "Send Request (r)"),
         (
             PaletteAction::CancelRequest,
             "Cancel In-Flight Request (Esc)",
         ),
         (PaletteAction::NewRequest, "New Request (n)"),
-        (PaletteAction::SaveRequest, "Save Request to Collection (s)"),
+        (PaletteAction::SaveRequest, "Save Request (s / Ctrl+S)"),
+        (PaletteAction::RenameRequest, "Rename Selected Request (R)"),
+        (PaletteAction::DeleteRequest, "Delete Selected Request (d)"),
         (PaletteAction::CycleEnvironment, "Switch Environment (E)"),
         (
             PaletteAction::OpenExternalEditor,
             "Edit Body in $EDITOR (e)",
         ),
         (PaletteAction::ShowCurl, "View cURL Command (c)"),
+        (PaletteAction::ShowHelp, "Show Keybindings Help (?)"),
         (PaletteAction::Quit, "Quit xmres (q)"),
     ];
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalState {
+    None,
+    ProjectPicker {
+        cwd: PathBuf,
+        path_input: TextBuffer,
+        recent: Vec<RecentProject>,
+        selected: usize,
+        focus_input: bool,
+        error: Option<String>,
+        allow_dismiss: bool,
+    },
+    NewRequest {
+        name: TextBuffer,
+        collection: TextBuffer,
+        active_field: usize,
+    },
+    RenameRequest {
+        collection_idx: usize,
+        request_idx: usize,
+        name: TextBuffer,
+    },
+    ConfirmDelete {
+        collection_idx: usize,
+        request_idx: usize,
+        label: String,
+    },
+    Help,
 }
 
 #[derive(Debug)]
 pub struct AppState {
     pub project: ProjectConfig,
+    pub project_loaded: bool,
     pub environments: Vec<Environment>,
     pub active_env_idx: usize,
     pub collections: Vec<Collection>,
     pub selected_entry_idx: usize,
+    pub current_collection_idx: Option<usize>,
     pub current_request: RequestSpec,
+    pub url_buf: TextBuffer,
     pub focus: FocusPane,
     pub mode: InputMode,
+    pub modal: ModalState,
     pub request_tab: RequestTab,
     pub response_tab: ResponseTab,
     pub active_field: RequestField,
-    pub tab_editor_buf: String,
+    pub tab_editor_buf: TextBuffer,
     pub last_result: Option<ExecutionResult>,
     pub response_scroll: u16,
     pub is_loading: bool,
@@ -183,6 +212,7 @@ impl AppState {
         project: ProjectConfig,
         environments: Vec<Environment>,
         collections: Vec<Collection>,
+        project_loaded: bool,
     ) -> Self {
         let active_env_idx = project
             .default_environment
@@ -190,6 +220,10 @@ impl AppState {
             .and_then(|name| environments.iter().position(|e| e.name == name))
             .unwrap_or(0);
 
+        let initial_col_idx = collections
+            .first()
+            .filter(|c| !c.requests.is_empty())
+            .map(|_| 0);
         let initial_req = collections
             .first()
             .and_then(|c| c.requests.first())
@@ -199,29 +233,47 @@ impl AppState {
                 ..Default::default()
             });
 
+        let url_buf = TextBuffer::from_text(&initial_req.url);
+
         let mut state = Self {
             project,
+            project_loaded,
             environments,
             active_env_idx,
             collections,
             selected_entry_idx: 0,
+            current_collection_idx: initial_col_idx,
             current_request: initial_req,
+            url_buf,
             focus: FocusPane::Request,
             mode: InputMode::Normal,
+            modal: ModalState::None,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             active_field: RequestField::Url,
-            tab_editor_buf: String::new(),
+            tab_editor_buf: TextBuffer::default(),
             last_result: None,
             response_scroll: 0,
             is_loading: false,
-            status_message: "Ready. Press '?' or Ctrl+P for commands, 'r' to send.".to_string(),
+            status_message: "Ready. Press '?' for help, 'o' to open project, 'r' to send."
+                .to_string(),
             palette_query: String::new(),
             palette_selected: 0,
             should_quit: false,
         };
         state.sync_tab_buffer_from_request();
         state
+    }
+
+    pub fn reload_project(
+        &mut self,
+        project: ProjectConfig,
+        environments: Vec<Environment>,
+        collections: Vec<Collection>,
+    ) {
+        let name = project.name.clone();
+        *self = Self::new(project, environments, collections, true);
+        self.status_message = format!("Opened project `{name}`");
     }
 
     pub fn active_environment(&self) -> Option<&Environment> {
@@ -254,14 +306,20 @@ impl AppState {
     pub fn load_selected_entry(&mut self) {
         let entries = self.flattened_entries();
         if let Some(entry) = entries.get(self.selected_entry_idx) {
+            self.current_collection_idx = Some(entry.collection_idx);
             self.current_request = entry.request.clone();
+            self.url_buf.set_text(&self.current_request.url);
             self.sync_tab_buffer_from_request();
             self.status_message = format!("Loaded `{}`", self.current_request.name);
         }
     }
 
+    pub fn sync_url_from_buffer(&mut self) {
+        self.current_request.url = self.url_buf.as_str().to_string();
+    }
+
     pub fn sync_tab_buffer_from_request(&mut self) {
-        self.tab_editor_buf = match self.request_tab {
+        let text = match self.request_tab {
             RequestTab::Body => match &self.current_request.body {
                 RequestBody::None => String::new(),
                 RequestBody::Json(s) => s.clone(),
@@ -294,16 +352,19 @@ impl AppState {
             },
             RequestTab::Tests => self.current_request.tests.join("\n"),
         };
+        self.tab_editor_buf.set_text(text);
     }
 
     pub fn apply_tab_buffer_to_request(&mut self) {
-        let buf = self.tab_editor_buf.trim().to_string();
+        self.sync_url_from_buffer();
+        let raw = self.tab_editor_buf.as_str();
+        let buf = raw.trim().to_string();
         match self.request_tab {
             RequestTab::Body => {
                 if buf.is_empty() {
                     self.current_request.body = RequestBody::None;
                 } else {
-                    self.current_request.body = RequestBody::Json(self.tab_editor_buf.clone());
+                    self.current_request.body = RequestBody::Json(raw.to_string());
                 }
             }
             RequestTab::Headers => {
@@ -375,7 +436,7 @@ mod tests {
     use xmres_core::HttpMethod;
 
     #[test]
-    fn cycles_focus_and_environment() {
+    fn cycles_environment_and_tabs() {
         let proj = ProjectConfig::default();
         let envs = vec![
             Environment {
@@ -387,21 +448,23 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut state = AppState::new(proj, envs, vec![]);
+        let mut state = AppState::new(proj, envs, vec![], true);
         assert_eq!(state.active_environment().unwrap().name, "local");
         state.cycle_environment();
         assert_eq!(state.active_environment().unwrap().name, "staging");
 
-        assert_eq!(state.focus, FocusPane::Request);
-        state.focus = state.focus.next();
-        assert_eq!(state.focus, FocusPane::Response);
+        assert_eq!(state.request_tab, RequestTab::Body);
+        assert_eq!(state.request_tab.next(), RequestTab::Headers);
+        assert_eq!(state.request_tab.prev(), RequestTab::Tests);
     }
 
     #[test]
     fn applies_headers_and_body_buffers_to_request() {
-        let mut state = AppState::new(ProjectConfig::default(), vec![], vec![]);
+        let mut state = AppState::new(ProjectConfig::default(), vec![], vec![], true);
         state.request_tab = RequestTab::Headers;
-        state.tab_editor_buf = "Accept: application/json\nX-Trace: 123".into();
+        state
+            .tab_editor_buf
+            .set_text("Accept: application/json\nX-Trace: 123");
         state.apply_tab_buffer_to_request();
         assert_eq!(state.current_request.headers.len(), 2);
         assert_eq!(state.current_request.headers[1].key, "X-Trace");

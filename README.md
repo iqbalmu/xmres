@@ -11,8 +11,11 @@ cargo install --path .
 # Initialize a project in your repo (creates .xmres/)
 xmres init
 
-# Launch the interactive TUI
+# Launch the interactive TUI (opens Project Picker if current dir has no .xmres/)
 xmres
+
+# Or open a specific project directory directly
+xmres open ./examples/demo
 ```
 
 ## CLI Usage
@@ -51,8 +54,10 @@ xmres history --search users
 | `E` | Switch environment |
 | `i` / `u` / `b` | Enter Insert mode (current field / URL / Body) |
 | `e` | Open current Body/Tab in `$EDITOR` |
-| `s` / `n` | Save request / New request |
-| `Ctrl+P` | Open Command Palette |
+| `o` | Open / Switch / Init Project |
+| `s` / `Ctrl+S` | Save current request |
+| `n` / `R` / `d` | New request modal / Rename / Delete selected request |
+| `Ctrl+P` / `?` | Open Command Palette / Show Keybindings Help |
 | `q` | Quit |
 
 ## Workspace Structure

@@ -1,4 +1,5 @@
 pub mod history;
+pub mod recent;
 
 use std::fs;
 use std::path::{Path, PathBuf};
