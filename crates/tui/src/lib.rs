@@ -20,13 +20,16 @@ use tokio_util::sync::CancellationToken;
 use xmres_core::{Collection, ExecutionResult, RequestSpec, VariableContext};
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
-use xmres_storage::ProjectStore;
+use xmres_storage::{ProjectStore, history::HistoryStore};
 
 use crate::editor::edit_in_external_editor;
 use crate::state::{AppState, FocusPane, InputMode, PaletteAction, RequestField, RequestTab};
 
 enum AsyncEvent {
-    RequestFinished(ExecutionResult),
+    RequestFinished {
+        result: ExecutionResult,
+        secrets: Vec<String>,
+    },
 }
 
 pub async fn run() -> Result<()> {
@@ -47,6 +50,7 @@ pub async fn run() -> Result<()> {
     let mut state = AppState::new(project, environments, collections);
     let client = HttpClient::new();
     let secret_store = CompositeSecretStore::new(store.xmres_dir());
+    let history_store = HistoryStore::open(&store.history_db_path())?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -54,7 +58,15 @@ pub async fn run() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run_event_loop(&mut terminal, &mut state, &client, &store, &secret_store).await;
+    let res = run_event_loop(
+        &mut terminal,
+        &mut state,
+        &client,
+        &store,
+        &secret_store,
+        &history_store,
+    )
+    .await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -69,6 +81,7 @@ async fn run_event_loop(
     client: &HttpClient,
     store: &ProjectStore,
     secret_store: &CompositeSecretStore,
+    history_store: &HistoryStore,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<AsyncEvent>();
     let mut active_cancel: Option<CancellationToken> = None;
@@ -78,7 +91,9 @@ async fn run_event_loop(
 
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                AsyncEvent::RequestFinished(result) => {
+                AsyncEvent::RequestFinished { result, secrets } => {
+                    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                    let _ = history_store.record(&result, &secret_refs);
                     state.is_loading = false;
                     active_cancel = None;
                     state.response_scroll = 0;
@@ -422,10 +437,12 @@ fn execute_action(
         PaletteAction::SendRequest => {
             state.apply_tab_buffer_to_request();
             let mut ctx = VariableContext::new();
+            let mut resolved_secrets = Vec::new();
             if let Some(env) = state.active_environment() {
                 ctx.extend(env.variables.clone());
                 for (name, sref) in &env.secrets {
                     if let Ok(Some(val)) = secret_store.resolve(&env.name, name, sref) {
+                        resolved_secrets.push(val.clone());
                         ctx.insert(name.clone(), val);
                     }
                 }
@@ -454,7 +471,10 @@ fn execute_action(
 
             tokio::spawn(async move {
                 let result = client.execute(&resolved, timeout_ms, cancel).await;
-                let _ = tx.send(AsyncEvent::RequestFinished(result));
+                let _ = tx.send(AsyncEvent::RequestFinished {
+                    result,
+                    secrets: resolved_secrets,
+                });
             });
         }
     }
