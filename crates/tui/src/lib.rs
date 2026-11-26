@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -114,12 +114,7 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -129,8 +124,7 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture,
-        DisableBracketedPaste
+        DisableMouseCapture
     )?;
     terminal.show_cursor()?;
 
@@ -198,53 +192,12 @@ async fn run_event_loop(
                         &mut active_cancel,
                     )?;
                 }
-                Event::Paste(pasted) => {
-                    handle_paste(&pasted, state);
-                }
                 _ => {}
             }
         }
     }
 
     Ok(())
-}
-
-fn handle_paste(pasted: &str, state: &mut AppState) {
-    if !matches!(state.modal, ModalState::None) || state.mode == InputMode::CommandPalette {
-        return;
-    }
-    if state.focus == FocusPane::Request {
-        if state.active_field == RequestField::Url {
-            state.url_buf.insert_str(&pasted.replace('\n', ""));
-            state.apply_forms_to_request();
-            return;
-        }
-        match state.request_tab {
-            RequestTab::Body => {
-                if state.body_kind == crate::state::BodyKind::None {
-                    state.body_kind = crate::state::BodyKind::Json;
-                }
-                state.body_buf.insert_str(pasted);
-                state.apply_forms_to_request();
-            }
-            RequestTab::Headers | RequestTab::Query if state.mode == InputMode::Insert => {
-                state
-                    .kv_state
-                    .edit_buf
-                    .insert_str(&pasted.replace('\n', ""));
-            }
-            RequestTab::Auth if state.mode == InputMode::Insert => {
-                if let Some(buf) = state.auth_form.active_buffer_mut() {
-                    buf.insert_str(&pasted.replace('\n', ""));
-                    state.apply_forms_to_request();
-                }
-            }
-            RequestTab::Tests if state.mode == InputMode::Insert => {
-                state.tests_edit_buf.insert_str(&pasted.replace('\n', ""));
-            }
-            _ => {}
-        }
-    }
 }
 
 fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
@@ -419,9 +372,7 @@ fn handle_key(
         );
     }
 
-    if key.code == KeyCode::F(5)
-        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Enter)
-    {
+    if key.code == KeyCode::F(5) {
         commit_insert_cell(state);
         state.mode = InputMode::Normal;
         return execute_action(
@@ -433,11 +384,6 @@ fn handle_key(
             tx,
             active_cancel,
         );
-    }
-
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('f') {
-        state.format_json_body();
-        return Ok(());
     }
 
     match state.mode {
@@ -498,13 +444,7 @@ fn handle_insert_key(key: KeyEvent, state: &mut AppState) {
 
     match state.request_tab {
         RequestTab::Body => {
-            if key.code == KeyCode::Tab {
-                state.body_buf.insert_str("  ");
-            } else if key.code == KeyCode::Enter {
-                state.body_buf.insert_newline_auto_indent();
-            } else {
-                apply_text_key(key, &mut state.body_buf, true);
-            }
+            apply_text_key(key, &mut state.body_buf, true);
             state.apply_forms_to_request();
         }
         RequestTab::Headers | RequestTab::Query => {
@@ -618,15 +558,6 @@ fn handle_normal_key(
     tx: &mpsc::UnboundedSender<AsyncEvent>,
     active_cancel: &mut Option<CancellationToken>,
 ) -> Result<()> {
-    if state.focus == FocusPane::Request
-        && state.request_tab == RequestTab::Body
-        && state.active_field == RequestField::TabContent
-        && try_body_vim_normal(key, state)
-    {
-        return Ok(());
-    }
-    state.pending_vim_key = None;
-
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
         KeyCode::Char('1') => {
@@ -755,22 +686,8 @@ fn handle_normal_key(
             state.focus = FocusPane::Request;
             enter_edit_on_active_field(state);
         }
-        KeyCode::Char('[') => {
-            if state.focus == FocusPane::Request && state.request_tab == RequestTab::Body {
-                state.body_kind = state.body_kind.prev();
-                state.apply_forms_to_request();
-            } else {
-                state.response_tab = state.response_tab.prev();
-            }
-        }
-        KeyCode::Char(']') => {
-            if state.focus == FocusPane::Request && state.request_tab == RequestTab::Body {
-                state.body_kind = state.body_kind.next();
-                state.apply_forms_to_request();
-            } else {
-                state.response_tab = state.response_tab.next();
-            }
-        }
+        KeyCode::Char('[') => state.response_tab = state.response_tab.prev(),
+        KeyCode::Char(']') => state.response_tab = state.response_tab.next(),
         KeyCode::Char('a') if state.focus == FocusPane::Request => match state.request_tab {
             RequestTab::Headers | RequestTab::Query => {
                 if let Some(list) = state.active_kv_list_mut() {
@@ -925,109 +842,6 @@ fn handle_normal_key(
     }
 
     Ok(())
-}
-
-fn try_body_vim_normal(key: KeyEvent, state: &mut AppState) -> bool {
-    let pending = state.pending_vim_key.take();
-    match (pending, key.code) {
-        (Some('g'), KeyCode::Char('g')) => {
-            state.body_buf.move_to_top();
-            true
-        }
-        (Some('d'), KeyCode::Char('d')) => {
-            state.body_buf.delete_line();
-            state.apply_forms_to_request();
-            true
-        }
-        (_, KeyCode::Char('g')) => {
-            state.pending_vim_key = Some('g');
-            true
-        }
-        (_, KeyCode::Char('d')) => {
-            state.pending_vim_key = Some('d');
-            true
-        }
-        (_, KeyCode::Char('h')) | (_, KeyCode::Left) => {
-            state.body_buf.move_left();
-            true
-        }
-        (_, KeyCode::Char('l')) | (_, KeyCode::Right) => {
-            state.body_buf.move_right();
-            true
-        }
-        (_, KeyCode::Char('j')) | (_, KeyCode::Down) => {
-            state.body_buf.move_down();
-            true
-        }
-        (_, KeyCode::Char('k')) | (_, KeyCode::Up) => {
-            let (line, _) = state.body_buf.line_col();
-            if line == 0 && key.code == KeyCode::Up {
-                state.active_field = RequestField::Url;
-            } else {
-                state.body_buf.move_up();
-            }
-            true
-        }
-        (_, KeyCode::Char('0')) | (_, KeyCode::Home) => {
-            state.body_buf.move_home();
-            true
-        }
-        (_, KeyCode::Char('$')) | (_, KeyCode::End) => {
-            state.body_buf.move_end();
-            true
-        }
-        (_, KeyCode::Char('w')) => {
-            state.body_buf.move_word_forward();
-            true
-        }
-        (_, KeyCode::Char('b')) => {
-            state.body_buf.move_word_backward();
-            true
-        }
-        (_, KeyCode::Char('G')) => {
-            state.body_buf.move_to_bottom();
-            true
-        }
-        (_, KeyCode::Char('x')) => {
-            state.body_buf.delete();
-            state.apply_forms_to_request();
-            true
-        }
-        (_, KeyCode::Char('a')) => {
-            state.body_buf.move_right();
-            state.mode = InputMode::Insert;
-            true
-        }
-        (_, KeyCode::Char('A')) => {
-            state.body_buf.move_end();
-            state.mode = InputMode::Insert;
-            true
-        }
-        (_, KeyCode::Char('I')) => {
-            state.body_buf.move_home();
-            state.mode = InputMode::Insert;
-            true
-        }
-        (_, KeyCode::Char('o')) => {
-            if state.body_kind == crate::state::BodyKind::None {
-                state.body_kind = crate::state::BodyKind::Json;
-            }
-            state.body_buf.open_line_below();
-            state.apply_forms_to_request();
-            state.mode = InputMode::Insert;
-            true
-        }
-        (_, KeyCode::Char('O')) => {
-            if state.body_kind == crate::state::BodyKind::None {
-                state.body_kind = crate::state::BodyKind::Json;
-            }
-            state.body_buf.open_line_above();
-            state.apply_forms_to_request();
-            state.mode = InputMode::Insert;
-            true
-        }
-        _ => false,
-    }
 }
 
 fn enter_edit_on_active_field(state: &mut AppState) {

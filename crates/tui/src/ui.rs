@@ -9,8 +9,7 @@ use xmres_core::{ApiKeyLocation, HttpMethod};
 
 use crate::json_hl::highlight_json;
 use crate::state::{
-    AppState, AuthKind, BodyKind, FocusPane, InputMode, ModalState, RequestField, RequestTab,
-    ResponseTab,
+    AppState, AuthKind, FocusPane, InputMode, ModalState, RequestField, RequestTab, ResponseTab,
 };
 use crate::text_edit::TextBuffer;
 
@@ -380,82 +379,19 @@ fn draw_request_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 }
 
-fn draw_body_tab(frame: &mut Frame, area: Rect, state: &mut AppState, pane_active: bool) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(2)])
-        .split(area);
-
-    let mut bar_spans = vec![Span::styled("Type: ", Style::default().fg(Color::DarkGray))];
-    for k in BodyKind::ALL {
-        let style = if k == state.body_kind {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        bar_spans.push(Span::styled(format!(" {} ", k.title()), style));
-        bar_spans.push(Span::raw(" "));
-    }
-
-    if state.body_kind == BodyKind::Json && !state.body_buf.as_str().trim().is_empty() {
-        let valid = serde_json::from_str::<serde_json::Value>(state.body_buf.as_str()).is_ok();
-        if valid {
-            bar_spans.push(Span::styled(
-                "  JSON ✓ ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            bar_spans.push(Span::styled(
-                "  JSON ✗ ",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-    frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);
-
-    if state.body_kind == BodyKind::None {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No body (press ']' or '[' to switch to JSON / Raw / Form).",
-                Style::default().fg(Color::DarkGray),
-            )),
-            chunks[1],
-        );
-        return;
-    }
-
-    let show_cursor = pane_active && state.active_field == RequestField::TabContent;
-    let is_insert = show_cursor && state.mode == InputMode::Insert;
-
-    let (cur_line, _) = state.body_buf.line_col();
-    let view_height = chunks[1].height.max(1) as usize;
-    let mut scroll = state.body_scroll as usize;
-    if cur_line < scroll {
-        scroll = cur_line;
-    } else if cur_line >= scroll + view_height {
-        scroll = cur_line + 1 - view_height;
-    }
-    state.body_scroll = scroll as u16;
-
-    let text = if state.body_buf.as_str().is_empty() && !is_insert {
+fn draw_body_tab(frame: &mut Frame, area: Rect, state: &AppState, pane_active: bool) {
+    let editing = pane_active
+        && state.mode == InputMode::Insert
+        && state.active_field == RequestField::TabContent;
+    let text = if state.body_buf.as_str().is_empty() && !editing {
         Text::from(Span::styled(
-            " 1 │ Empty body. Press 'i'/'b' to edit, Ctrl+V to paste, 'e' for $EDITOR.",
+            "Empty JSON body. Press 'b' or click here to edit, 'e' for $EDITOR.",
             Style::default().fg(Color::DarkGray),
         ))
     } else {
-        render_numbered_multiline_with_cursor(&state.body_buf, show_cursor, is_insert)
+        render_multiline_with_cursor(&state.body_buf, editing)
     };
-    frame.render_widget(
-        Paragraph::new(text)
-            .scroll((state.body_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        chunks[1],
-    );
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), area);
 }
 
 fn draw_kv_table_tab(frame: &mut Frame, area: Rect, state: &AppState, pane_active: bool) {
@@ -903,7 +839,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
             "Tab: Sub-tab  •  a: Add assertion  •  Enter: Edit  •  d: Del  •  r: Send"
         }
         (_, FocusPane::Request, RequestTab::Body) => {
-            "Tab: Sub-tab  •  i/a/o: Edit  •  hjkl/w/b/dd: Vim  •  Ctrl+F: Format  •  e: $EDITOR  •  r: Send"
+            "Tab: Sub-tab  •  u: Edit URL  •  b: Edit Body  •  e: $EDITOR  •  r: Send"
         }
         (_, FocusPane::Response, _) => {
             "Tab: Sub-tab  •  j/k or Scroll: Scroll  •  1-3: Pane  •  r: Resend"
@@ -1233,32 +1169,18 @@ fn render_inline_with_cursor(buf: &TextBuffer, show_cursor: bool) -> Vec<Span<'s
     ]
 }
 
-fn render_numbered_multiline_with_cursor(
-    buf: &TextBuffer,
-    show_cursor: bool,
-    is_insert: bool,
-) -> Text<'static> {
+fn render_multiline_with_cursor(buf: &TextBuffer, show_cursor: bool) -> Text<'static> {
+    if !show_cursor {
+        return Text::from(buf.as_str().to_string());
+    }
     let (cur_line, cur_col) = buf.line_col();
-    let cursor_bg = if is_insert {
-        Color::Yellow
-    } else {
-        Color::Cyan
-    };
     let lines: Vec<Line<'static>> = buf
         .as_str()
         .split('\n')
         .enumerate()
         .map(|(idx, line)| {
-            let gutter = Span::styled(
-                format!("{:>3} │ ", idx + 1),
-                Style::default().fg(if show_cursor && idx == cur_line {
-                    Color::Yellow
-                } else {
-                    Color::DarkGray
-                }),
-            );
-            if !show_cursor || idx != cur_line {
-                return Line::from(vec![gutter, Span::raw(line.to_string())]);
+            if idx != cur_line {
+                return Line::from(line.to_string());
             }
             let chars: Vec<char> = line.chars().collect();
             let col = cur_col.min(chars.len());
@@ -1273,9 +1195,11 @@ fn render_numbered_multiline_with_cursor(
                 String::new()
             };
             Line::from(vec![
-                gutter,
                 Span::raw(before),
-                Span::styled(cursor_ch, Style::default().fg(Color::Black).bg(cursor_bg)),
+                Span::styled(
+                    cursor_ch,
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
+                ),
                 Span::raw(after),
             ])
         })
