@@ -1,0 +1,69 @@
+[workspace]
+members = [
+    ".",
+    "crates/core",
+    "crates/http-client",
+    "crates/storage",
+    "crates/secrets",
+    "crates/cli",
+    "crates/tui",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["iqbalmu <iqbalmu160@gmail.com>"]
+
+[workspace.dependencies]
+xmres-core = { path = "crates/core" }
+xmres-http-client = { path = "crates/http-client" }
+xmres-storage = { path = "crates/storage" }
+xmres-secrets = { path = "crates/secrets" }
+xmres-cli = { path = "crates/cli" }
+xmres-tui = { path = "crates/tui" }
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "gzip", "brotli", "deflate"] }
+ratatui = "0.29"
+crossterm = "0.28"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+keyring = "3"
+openapiv3 = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+url = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+wiremock = "0.6"
+
+[package]
+name = "xmres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A fast, keyboard-first API engineering toolkit for exploring, testing, debugging, validating, and automating HTTP APIs from the terminal."
+
+[[bin]]
+name = "xmres"
+path = "src/main.rs"
+
+[dependencies]
+xmres-core.workspace = true
+xmres-cli.workspace = true
+xmres-tui.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true

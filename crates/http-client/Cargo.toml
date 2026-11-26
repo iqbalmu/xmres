@@ -1,0 +1,18 @@
+[package]
+name = "xmres-http-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xmres-core.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,9 @@
+/target/
+Cargo.lock
+*.swp
+*.swo
+.DS_Store
+.xmres/history/
+.xmres/.secrets.local
+.xmres/*.db
+.xmres/*.db-*
