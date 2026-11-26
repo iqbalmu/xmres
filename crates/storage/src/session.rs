@@ -27,6 +27,10 @@ pub struct SavedSession {
     pub show_sidebar: bool,
     #[serde(default)]
     pub scratchpad_request: Option<RequestSpec>,
+    #[serde(default)]
+    pub sidebar_pct: Option<u16>,
+    #[serde(default)]
+    pub request_pct: Option<u16>,
 }
 
 fn default_true() -> bool {
@@ -90,10 +94,14 @@ mod tests {
             active_tab_idx: 0,
             show_sidebar: true,
             scratchpad_request: None,
+            sidebar_pct: Some(30),
+            request_pct: Some(50),
         };
         store.save(&session).unwrap();
 
         let loaded = store.load().unwrap();
+        assert_eq!(loaded.sidebar_pct, Some(30));
+        assert_eq!(loaded.request_pct, Some(50));
         assert_eq!(loaded.tabs.len(), 1);
         assert_eq!(loaded.tabs[0].active_env.as_deref(), Some("local"));
         assert_eq!(

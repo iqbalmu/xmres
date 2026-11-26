@@ -37,7 +37,8 @@ use xmres_storage::{ProjectStore, history::HistoryStore};
 use crate::editor::edit_in_external_editor;
 use crate::state::{
     AppState, AuthKind, EnvManagerFocus, EnvManagerSubModal, FocusPane, InputMode, ModalState,
-    PaletteAction, PickerView, RequestField, RequestTab, autocomplete_path, load_dir_entries,
+    PaletteAction, PickerView, RequestField, RequestTab, ResizeDrag, autocomplete_path,
+    load_dir_entries,
 };
 use crate::text_edit::TextBuffer;
 
@@ -133,6 +134,12 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
             }
         }
         state.show_sidebar = sess.show_sidebar;
+        if let Some(p) = sess.sidebar_pct {
+            state.sidebar_pct = p.clamp(12, 60);
+        }
+        if let Some(p) = sess.request_pct {
+            state.request_pct = p.clamp(20, 80);
+        }
     }
 
     if let Some((proj, envs, cols)) = loaded {
@@ -220,6 +227,8 @@ fn save_session_state(state: &mut AppState, session_store: &SessionStore) {
         active_tab_idx: state.active_tab_idx,
         show_sidebar: state.show_sidebar,
         scratchpad_request,
+        sidebar_pct: Some(state.sidebar_pct),
+        request_pct: Some(state.request_pct),
     };
     let _ = session_store.save(&sess);
 }
@@ -334,6 +343,22 @@ fn handle_mouse(
     let row = mouse.row;
 
     match mouse.kind {
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.resize_drag = None;
+        }
+        MouseEventKind::Drag(MouseButton::Left) => match state.resize_drag {
+            Some(ResizeDrag::Sidebar) if state.layout.main_area.width > 0 => {
+                let rel = col.saturating_sub(state.layout.main_area.x) as u32;
+                let pct = (rel * 100 / state.layout.main_area.width as u32) as u16;
+                state.sidebar_pct = pct.clamp(12, 60);
+            }
+            Some(ResizeDrag::Vertical) if state.layout.right_area.height > 0 => {
+                let rel = row.saturating_sub(state.layout.right_area.y) as u32;
+                let pct = (rel * 100 / state.layout.right_area.height as u32) as u16;
+                state.request_pct = pct.clamp(20, 80);
+            }
+            _ => {}
+        },
         MouseEventKind::ScrollUp => {
             if rect_contains(state.layout.response_pane, col, row) {
                 state.response_scroll = state.response_scroll.saturating_sub(3);
@@ -352,6 +377,26 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if state.show_sidebar
+                && state.layout.collections_pane.width > 0
+                && row >= state.layout.main_area.y
+                && row < state.layout.main_area.bottom()
+                && col >= state.layout.collections_pane.right().saturating_sub(1)
+                && col <= state.layout.collections_pane.right()
+            {
+                state.resize_drag = Some(ResizeDrag::Sidebar);
+                return Ok(());
+            }
+            if state.layout.request_pane.height > 0
+                && col >= state.layout.right_area.x
+                && col < state.layout.right_area.right()
+                && row >= state.layout.request_pane.bottom().saturating_sub(1)
+                && row <= state.layout.request_pane.bottom()
+            {
+                state.resize_drag = Some(ResizeDrag::Vertical);
+                return Ok(());
+            }
+
             if state.mode == InputMode::Insert {
                 commit_insert_cell(state);
                 state.mode = InputMode::Normal;
@@ -973,6 +1018,27 @@ fn handle_normal_key(
             },
             FocusPane::Response => {}
         },
+        KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.show_sidebar {
+                state.sidebar_pct = state.sidebar_pct.saturating_sub(3).clamp(12, 60);
+            }
+        }
+        KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.show_sidebar {
+                state.sidebar_pct = (state.sidebar_pct + 3).clamp(12, 60);
+            }
+        }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.request_pct = state.request_pct.saturating_sub(3).clamp(20, 80);
+        }
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.request_pct = (state.request_pct + 3).clamp(20, 80);
+        }
+        KeyCode::Char('=') => {
+            state.sidebar_pct = 25;
+            state.request_pct = 46;
+            state.status_message = "Reset pane sizes (25% / 46%)".to_string();
+        }
         KeyCode::Left | KeyCode::Char('h') if state.focus == FocusPane::Request => {
             match state.request_tab {
                 RequestTab::Headers | RequestTab::Query => state.kv_state.selected_col = 0,

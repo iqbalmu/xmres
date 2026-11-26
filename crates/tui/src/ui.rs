@@ -31,10 +31,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     draw_top_bar(frame, root[0], state);
 
     let main_area = root[1];
+    state.layout.main_area = main_area;
     if state.show_sidebar {
+        let side = state.sidebar_pct.clamp(12, 60);
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(25), Constraint::Percentage(75)])
+            .constraints([
+                Constraint::Percentage(side),
+                Constraint::Percentage(100 - side),
+            ])
             .split(main_area);
         state.layout.collections_pane = cols[0];
         draw_collections(frame, cols[0], state);
@@ -215,9 +220,14 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
 }
 
 fn draw_right_workspace(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    state.layout.right_area = area;
+    let req_pct = state.request_pct.clamp(20, 80);
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .constraints([
+            Constraint::Percentage(req_pct),
+            Constraint::Percentage(100 - req_pct),
+        ])
         .split(area);
     state.layout.request_pane = rows[0];
     state.layout.response_pane = rows[1];
@@ -1710,6 +1720,7 @@ fn draw_help_modal(frame: &mut Frame) {
         Line::from("  1 / 2 / 3        Focus [1] Collections, [2] Request, [3] Response"),
         Line::from("  Tab / Shift+Tab  Cycle sub-tabs inside active pane"),
         Line::from("  \\                Toggle Collections sidebar"),
+        Line::from("  Ctrl+Arrows / =  Resize panes / Reset pane sizes (or drag borders)"),
         Line::from(""),
         Line::from(Span::styled(
             " Editing & Requests",

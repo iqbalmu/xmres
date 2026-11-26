@@ -252,8 +252,16 @@ pub struct KvTableState {
     pub edit_buf: TextBuffer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDrag {
+    Sidebar,
+    Vertical,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LayoutMap {
+    pub main_area: Rect,
+    pub right_area: Rect,
     pub project_tab_rects: Vec<(usize, Rect)>,
     pub new_tab_btn: Rect,
     pub env_btn: Rect,
@@ -572,6 +580,9 @@ pub struct AppState {
     pub palette_selected: usize,
     pub var_ac_selected: usize,
     pub var_ac_dismissed: bool,
+    pub sidebar_pct: u16,
+    pub request_pct: u16,
+    pub resize_drag: Option<ResizeDrag>,
     pub layout: LayoutMap,
     pub pending_save_request: Option<RequestSpec>,
     pub should_quit: bool,
@@ -636,6 +647,9 @@ impl AppState {
             palette_selected: 0,
             var_ac_selected: 0,
             var_ac_dismissed: false,
+            sidebar_pct: 25,
+            request_pct: 46,
+            resize_drag: None,
             layout: LayoutMap::default(),
             pending_save_request: None,
             should_quit: false,
