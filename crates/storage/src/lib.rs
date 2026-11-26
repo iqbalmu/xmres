@@ -18,6 +18,9 @@ pub enum StorageError {
     #[error("item not found: {0}")]
     NotFound(String),
 
+    #[error("{0}")]
+    InvalidOperation(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -153,10 +156,89 @@ impl ProjectStore {
     }
 
     pub fn save_environment(&self, env: &Environment) -> Result<()> {
+        validate_env_name(&env.name)?;
         fs::create_dir_all(self.environments_dir())?;
         let path = self.environments_dir().join(format!("{}.yaml", env.name));
         fs::write(path, serde_yaml_ng::to_string(env)?)?;
         Ok(())
+    }
+
+    /// Deletes an environment YAML file, refusing to delete the last remaining environment.
+    pub fn delete_environment(&self, name: &str) -> Result<()> {
+        let envs = self.list_environments()?;
+        if envs.len() <= 1 {
+            return Err(StorageError::InvalidOperation(
+                "cannot delete the last remaining environment".into(),
+            ));
+        }
+        let path = self.environment_file_path(name).ok_or_else(|| {
+            StorageError::NotFound(format!("environment `{name}`"))
+        })?;
+        fs::remove_file(path)?;
+
+        if let Ok(mut cfg) = self.load_project()
+            && cfg.default_environment.as_deref() == Some(name)
+        {
+            let remaining = self.list_environments()?;
+            cfg.default_environment = remaining.into_iter().next().map(|e| e.name);
+            self.save_project(&cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Renames an environment file and updates `default_environment` in `project.yaml` if needed.
+    pub fn rename_environment(&self, old_name: &str, new_name: &str) -> Result<Environment> {
+        let new_name = new_name.trim();
+        validate_env_name(new_name)?;
+        if old_name == new_name {
+            return self.load_environment(old_name);
+        }
+        if self.environment_file_path(new_name).is_some() {
+            return Err(StorageError::InvalidOperation(format!(
+                "environment `{new_name}` already exists"
+            )));
+        }
+        let old_path = self.environment_file_path(old_name).ok_or_else(|| {
+            StorageError::NotFound(format!("environment `{old_name}`"))
+        })?;
+        let raw = fs::read_to_string(&old_path)?;
+        let mut env: Environment = serde_yaml_ng::from_str(&raw)?;
+        env.name = new_name.to_string();
+        self.save_environment(&env)?;
+        if old_path != self.environments_dir().join(format!("{new_name}.yaml")) {
+            fs::remove_file(old_path)?;
+        }
+
+        if let Ok(mut cfg) = self.load_project()
+            && cfg.default_environment.as_deref() == Some(old_name)
+        {
+            cfg.default_environment = Some(new_name.to_string());
+            self.save_project(&cfg)?;
+        }
+        Ok(env)
+    }
+
+    /// Sets `default_environment` in `project.yaml` after verifying the environment exists.
+    pub fn set_default_environment(&self, name: &str) -> Result<ProjectConfig> {
+        if self.environment_file_path(name).is_none() {
+            return Err(StorageError::NotFound(format!("environment `{name}`")));
+        }
+        let mut cfg = self.load_project()?;
+        cfg.default_environment = Some(name.to_string());
+        self.save_project(&cfg)?;
+        Ok(cfg)
+    }
+
+    fn environment_file_path(&self, name: &str) -> Option<PathBuf> {
+        let yaml = self.environments_dir().join(format!("{name}.yaml"));
+        if yaml.exists() {
+            return Some(yaml);
+        }
+        let yml = self.environments_dir().join(format!("{name}.yml"));
+        if yml.exists() {
+            return Some(yml);
+        }
+        None
     }
 
     pub fn list_collections(&self) -> Result<Vec<Collection>> {
@@ -191,6 +273,21 @@ impl ProjectStore {
         fs::write(path, serde_yaml_ng::to_string(col)?)?;
         Ok(())
     }
+}
+
+fn validate_env_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed == "."
+    {
+        return Err(StorageError::InvalidOperation(format!(
+            "invalid environment name `{name}`"
+        )));
+    }
+    Ok(())
 }
 
 fn is_yaml(path: &Path) -> bool {
@@ -239,5 +336,41 @@ mod tests {
         let loaded_col = store.load_collection("users").unwrap();
         assert_eq!(loaded_col.requests.len(), 1);
         assert_eq!(loaded_col.requests[0].id, "users.list");
+    }
+
+    #[test]
+    fn manages_environments_rename_default_and_delete_guard() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        store.init_project("demo").unwrap();
+
+        // Cannot delete the last remaining environment.
+        let err = store.delete_environment("local").unwrap_err();
+        assert!(matches!(err, StorageError::InvalidOperation(_)));
+
+        let staging = Environment {
+            name: "staging".into(),
+            ..Default::default()
+        };
+        store.save_environment(&staging).unwrap();
+        store.set_default_environment("staging").unwrap();
+        assert_eq!(
+            store.load_project().unwrap().default_environment.as_deref(),
+            Some("staging")
+        );
+
+        let renamed = store.rename_environment("staging", "prod").unwrap();
+        assert_eq!(renamed.name, "prod");
+        assert_eq!(
+            store.load_project().unwrap().default_environment.as_deref(),
+            Some("prod")
+        );
+
+        store.delete_environment("prod").unwrap();
+        assert_eq!(store.list_environments().unwrap().len(), 1);
+        assert_eq!(
+            store.load_project().unwrap().default_environment.as_deref(),
+            Some("local")
+        );
     }
 }

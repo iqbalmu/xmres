@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use xmres_core::testing::evaluate_assertions;
-use xmres_core::{ExecutionResult, RequestSpec, VariableContext, curl, openapi};
+use xmres_core::{Environment, ExecutionResult, RequestSpec, VariableContext, curl, openapi};
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
 use xmres_storage::{ProjectStore, history::HistoryStore};
@@ -73,6 +73,11 @@ enum Commands {
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Manage project environments and variables
+    Env {
+        #[command(subcommand)]
+        action: EnvAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -95,6 +100,37 @@ enum SecretAction {
         #[arg(long, help = "Store in OS keyring instead of .xmres/.secrets.local")]
         keyring: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvAction {
+    /// List all environments in the project
+    List {
+        #[arg(long, help = "Output environments as JSON")]
+        json: bool,
+    },
+    /// Show variables and secret references for an environment
+    Show {
+        name: String,
+        #[arg(long, help = "Output environment as JSON")]
+        json: bool,
+    },
+    /// Create a new environment
+    Create { name: String },
+    /// Rename an existing environment
+    Rename { old_name: String, new_name: String },
+    /// Delete an environment (cannot delete the last remaining environment)
+    Delete { name: String },
+    /// Set the project's default environment
+    Default { name: String },
+    /// Set a variable in an environment
+    Set {
+        env: String,
+        key: String,
+        value: String,
+    },
+    /// Remove a variable from an environment
+    Unset { env: String, key: String },
 }
 
 pub async fn run() -> Result<i32> {
@@ -272,6 +308,113 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
         },
+        Commands::Env { action } => handle_env_command(&store, action),
+    }
+}
+
+fn handle_env_command(store: &ProjectStore, action: EnvAction) -> Result<i32> {
+    let secret_store = CompositeSecretStore::new(store.xmres_dir());
+    match action {
+        EnvAction::List { json } => {
+            let envs = store.list_environments()?;
+            let default_env = store
+                .load_project()
+                .ok()
+                .and_then(|p| p.default_environment);
+            if json {
+                let payload: Vec<serde_json::Value> = envs
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "name": e.name,
+                            "default": default_env.as_deref() == Some(e.name.as_str()),
+                            "variables": e.variables.len(),
+                            "secrets": e.secrets.len(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                for e in envs {
+                    let mark = if default_env.as_deref() == Some(e.name.as_str()) {
+                        " (default)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{}{} — {} vars, {} secrets",
+                        e.name,
+                        mark,
+                        e.variables.len(),
+                        e.secrets.len()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        EnvAction::Show { name, json } => {
+            let env = store.load_environment(&name)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!("Environment: {}", env.name);
+                println!("Variables ({}):", env.variables.len());
+                for (k, v) in &env.variables {
+                    println!("  {k} = {v}");
+                }
+                println!("Secrets ({}):", env.secrets.len());
+                for (k, sref) in &env.secrets {
+                    println!("  {k} = •••• ({:?})", sref.source);
+                }
+            }
+            Ok(0)
+        }
+        EnvAction::Create { name } => {
+            let trimmed = name.trim();
+            if store.load_environment(trimmed).is_ok() {
+                anyhow::bail!("environment `{trimmed}` already exists");
+            }
+            let env = Environment {
+                name: trimmed.to_string(),
+                ..Default::default()
+            };
+            store.save_environment(&env)?;
+            println!("Created environment `{}`", env.name);
+            Ok(0)
+        }
+        EnvAction::Rename { old_name, new_name } => {
+            let renamed = store.rename_environment(&old_name, &new_name)?;
+            secret_store.rename_env(&old_name, &renamed.name)?;
+            println!("Renamed environment `{old_name}` -> `{}`", renamed.name);
+            Ok(0)
+        }
+        EnvAction::Delete { name } => {
+            store.delete_environment(&name)?;
+            secret_store.delete_env(&name)?;
+            println!("Deleted environment `{name}`");
+            Ok(0)
+        }
+        EnvAction::Default { name } => {
+            store.set_default_environment(&name)?;
+            println!("Default environment set to `{name}`");
+            Ok(0)
+        }
+        EnvAction::Set { env, key, value } => {
+            let mut e = store.load_environment(&env)?;
+            e.variables.insert(key.clone(), value);
+            store.save_environment(&e)?;
+            println!("Set `{key}` in environment `{env}`");
+            Ok(0)
+        }
+        EnvAction::Unset { env, key } => {
+            let mut e = store.load_environment(&env)?;
+            if e.variables.remove(&key).is_none() {
+                anyhow::bail!("variable `{key}` not found in environment `{env}`");
+            }
+            store.save_environment(&e)?;
+            println!("Removed `{key}` from environment `{env}`");
+            Ok(0)
+        }
     }
 }
 
@@ -352,6 +495,14 @@ mod tests {
                 collection: Some(_),
                 env: Some(_),
                 json: true
+            }
+        ));
+
+        let env_cli = Cli::try_parse_from(["xmres", "env", "set", "local", "base_url", "http://x"]).unwrap();
+        assert!(matches!(
+            env_cli.command,
+            Commands::Env {
+                action: EnvAction::Set { .. }
             }
         ));
     }

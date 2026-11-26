@@ -5,12 +5,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
 };
-use xmres_core::{ApiKeyLocation, HttpMethod};
+use xmres_core::{ApiKeyLocation, HttpMethod, SecretSource};
 
 use crate::json_hl::highlight_json;
 use crate::state::{
-    AppState, AuthKind, FocusPane, InputMode, ModalState, PickerView, RequestField, RequestTab,
-    ResponseTab,
+    AppState, AuthKind, EnvManagerFocus, EnvManagerSubModal, FocusPane, InputMode, ModalState,
+    PickerView, RequestField, RequestTab, ResponseTab,
 };
 use crate::text_edit::TextBuffer;
 
@@ -48,6 +48,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     match &state.modal {
         ModalState::None => {}
+        ModalState::EnvManager { .. } => draw_env_manager_modal(frame, state),
         ModalState::ProjectPicker { .. } => draw_project_picker(frame, state),
         ModalState::NewRequest { .. } => draw_new_request_modal(frame, state),
         ModalState::RenameRequest { .. } => draw_rename_modal(frame, state),
@@ -57,6 +58,11 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     if state.mode == InputMode::CommandPalette {
         draw_command_palette(frame, state);
+    } else if state.mode == InputMode::Insert
+        && matches!(state.modal, ModalState::None)
+        && let Some((_after, items)) = state.var_autocomplete_candidates()
+    {
+        draw_var_autocomplete(frame, state, &items);
     }
 }
 
@@ -329,8 +335,13 @@ fn draw_request_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
             "Enter URL (click or press 'u')...",
             Style::default().fg(Color::DarkGray),
         ));
+    } else if editing_url {
+        url_spans.extend(render_inline_with_cursor(&state.url_buf, true));
     } else {
-        url_spans.extend(render_inline_with_cursor(&state.url_buf, editing_url));
+        url_spans.extend(style_var_tokens(
+            state.url_buf.as_str(),
+            state.active_environment(),
+        ));
     }
     let url_bg = if active && state.active_field == RequestField::Url {
         Color::Rgb(36, 40, 52)
@@ -341,6 +352,12 @@ fn draw_request_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
         Paragraph::new(Line::from(url_spans)).style(Style::default().bg(url_bg)),
         url_cols[1],
     );
+
+    if state.url_buf.as_str().contains("{{") {
+        let preview_spans =
+            render_resolved_preview(state.url_buf.as_str(), state.active_environment());
+        frame.render_widget(Paragraph::new(Line::from(preview_spans)), chunks[1]);
+    }
 
     let send_bg = if state.is_loading {
         Color::Red
@@ -1177,6 +1194,468 @@ fn draw_new_request_modal(frame: &mut Frame, state: &AppState) {
     );
 }
 
+fn draw_var_autocomplete(
+    frame: &mut Frame,
+    state: &AppState,
+    items: &[(bool, String, String)],
+) {
+    let max_visible = items.len().min(7) as u16;
+    let popup_h = max_visible + 2;
+    let popup_w = 48u16.min(frame.area().width.saturating_sub(2));
+
+    let (x, y) = if state.active_field == RequestField::Url && state.layout.url_box.width > 0 {
+        (
+            state.layout.url_box.x,
+            state.layout.url_box.y.saturating_add(2),
+        )
+    } else {
+        (
+            state.layout.request_pane.x.saturating_add(2),
+            state.layout.request_pane.y.saturating_add(5),
+        )
+    };
+    let clamped_x = x.min(frame.area().width.saturating_sub(popup_w));
+    let clamped_y = y.min(frame.area().height.saturating_sub(popup_h));
+    let area = Rect::new(clamped_x, clamped_y, popup_w, popup_h);
+    frame.render_widget(Clear, area);
+
+    let selected = state.var_ac_selected.min(items.len() - 1);
+    let list_items: Vec<ListItem> = items
+        .iter()
+        .enumerate()
+        .take(max_visible as usize)
+        .map(|(i, (is_sec, k, v))| {
+            let badge = if *is_sec { "[SEC]" } else { "[VAR]" };
+            let style = if i == selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if *is_sec {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            ListItem::new(format!(" {badge} {k} = {v}")).style(style)
+        })
+        .collect();
+
+    frame.render_widget(
+        List::new(list_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Variables (Tab/Enter: Insert, Esc: Hide) "),
+        ),
+        area,
+    );
+}
+
+fn lookup_env_token<'a>(
+    raw_name: &str,
+    env: Option<&'a xmres_core::Environment>,
+) -> Option<Result<&'a str, ()>> {
+    let env = env?;
+    let stripped = raw_name.strip_prefix("env.").unwrap_or(raw_name);
+    if let Some(v) = env
+        .variables
+        .get(raw_name)
+        .or_else(|| env.variables.get(stripped))
+    {
+        return Some(Ok(v.as_str()));
+    }
+    if env.secrets.contains_key(raw_name) || env.secrets.contains_key(stripped) {
+        return Some(Err(()));
+    }
+    None
+}
+
+fn style_var_tokens(input: &str, env: Option<&xmres_core::Environment>) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            spans.push(Span::raw(rest[..start].to_string()));
+        }
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let token = &rest[start..start + 2 + end + 2];
+            let name = after[..end].trim();
+            let color = match lookup_env_token(name, env) {
+                Some(Ok(_)) => Color::Green,
+                Some(Err(())) => Color::Yellow,
+                None => Color::Red,
+            };
+            spans.push(Span::styled(
+                token.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            rest = &after[end + 2..];
+        } else {
+            spans.push(Span::raw(rest[start..].to_string()));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    spans
+}
+
+fn render_resolved_preview(
+    input: &str,
+    env: Option<&xmres_core::Environment>,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(" ↳ ", Style::default().fg(Color::DarkGray))];
+    let mut rest = input;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            spans.push(Span::styled(
+                rest[..start].to_string(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let token = &rest[start..start + 2 + end + 2];
+            let name = after[..end].trim();
+            match lookup_env_token(name, env) {
+                Some(Ok(val)) => spans.push(Span::styled(
+                    val.to_string(),
+                    Style::default().fg(Color::Green),
+                )),
+                Some(Err(())) => spans.push(Span::styled(
+                    "••••".to_string(),
+                    Style::default().fg(Color::Yellow),
+                )),
+                None => spans.push(Span::styled(
+                    token.to_string(),
+                    Style::default().fg(Color::Red),
+                )),
+            }
+            rest = &after[end + 2..];
+        } else {
+            spans.push(Span::styled(
+                rest[start..].to_string(),
+                Style::default().fg(Color::Gray),
+            ));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push(Span::styled(
+            rest.to_string(),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    spans
+}
+
+fn draw_env_manager_modal(frame: &mut Frame, state: &AppState) {
+    let ModalState::EnvManager {
+        env_selected,
+        entry_selected,
+        focus,
+        sub_modal,
+        error,
+    } = &state.modal
+    else {
+        return;
+    };
+
+    let area = centered_rect(82, 76, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Environment Manager (Tab: Switch Pane, Esc: Close) ");
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let vsplit = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(2)])
+        .split(inner);
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+        .split(vsplit[0]);
+
+    let default_env = state.project.default_environment.as_deref();
+    let env_items: Vec<ListItem> = state
+        .environments
+        .iter()
+        .enumerate()
+        .map(|(i, env)| {
+            let active_mark = if i == state.active_env_idx { "●" } else { " " };
+            let default_mark = if default_env == Some(env.name.as_str()) {
+                " ★"
+            } else {
+                ""
+            };
+            let style = if i == *env_selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if i == state.active_env_idx {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default()
+            };
+            ListItem::new(format!(
+                " {active_mark} {}{default_mark} ({})",
+                env.name,
+                env.variables.len() + env.secrets.len()
+            ))
+            .style(style)
+        })
+        .collect();
+
+    let left_border = if *focus == EnvManagerFocus::EnvList {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    frame.render_widget(
+        List::new(env_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(left_border))
+                .title(" Environments "),
+        ),
+        panes[0],
+    );
+
+    let selected_env = state.environments.get(*env_selected);
+    let right_title = match selected_env {
+        Some(e) => format!(" Variables & Secrets: {} ", e.name),
+        None => " Variables & Secrets ".to_string(),
+    };
+    let mut entry_items: Vec<ListItem> = Vec::new();
+    if let Some(env) = selected_env {
+        let mut rows: Vec<(bool, &str, String)> = env
+            .variables
+            .iter()
+            .map(|(k, v)| (false, k.as_str(), v.clone()))
+            .chain(
+                env.secrets
+                    .iter()
+                    .map(|(k, r)| (true, k.as_str(), format!("•••• ({:?})", r.source))),
+            )
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        for (i, (is_sec, k, v)) in rows.into_iter().enumerate() {
+            let badge = if is_sec { "[SEC]" } else { "[VAR]" };
+            let line_text = format!(" {badge} {k} = {v}");
+            let style = if *focus == EnvManagerFocus::Entries && i == *entry_selected {
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_sec {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default()
+            };
+            entry_items.push(ListItem::new(line_text).style(style));
+        }
+    }
+    if entry_items.is_empty() {
+        entry_items.push(
+            ListItem::new("  (empty — press 'a' to add variable, 's' to add secret)")
+                .style(Style::default().fg(Color::DarkGray)),
+        );
+    }
+
+    let right_border = if *focus == EnvManagerFocus::Entries {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    frame.render_widget(
+        List::new(entry_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(right_border))
+                .title(right_title),
+        ),
+        panes[1],
+    );
+
+    let hint = match focus {
+        EnvManagerFocus::EnvList => {
+            " Enter: Activate | n: New | r: Rename | d: Delete | *: Set Default | Tab: Entries"
+        }
+        EnvManagerFocus::Entries => {
+            " a: Add Var | s: Add Secret | Enter/e: Edit | d: Delete | Tab: Environments"
+        }
+    };
+    let footer_lines = if let Some(err) = error {
+        vec![
+            Line::from(Span::styled(
+                format!(" Error: {err}"),
+                Style::default().fg(Color::Red),
+            )),
+            Line::from(Span::styled(hint, Style::default().fg(Color::Gray))),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                " ● Active   ★ Default",
+                Style::default().fg(Color::Green),
+            )),
+            Line::from(Span::styled(hint, Style::default().fg(Color::Gray))),
+        ]
+    };
+    frame.render_widget(Paragraph::new(footer_lines), vsplit[1]);
+
+    match sub_modal {
+        EnvManagerSubModal::None => {}
+        EnvManagerSubModal::CreateEnv { name } => {
+            let box_area = centered_rect(46, 22, frame.area());
+            frame.render_widget(Clear, box_area);
+            frame.render_widget(
+                Paragraph::new(Line::from(render_inline_with_cursor(name, true))).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Green))
+                        .title(" New Environment (Enter: Create, Esc: Cancel) "),
+                ),
+                box_area,
+            );
+        }
+        EnvManagerSubModal::RenameEnv { old_name, name } => {
+            let box_area = centered_rect(46, 22, frame.area());
+            frame.render_widget(Clear, box_area);
+            frame.render_widget(
+                Paragraph::new(Line::from(render_inline_with_cursor(name, true))).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(format!(
+                            " Rename `{old_name}` (Enter: Save, Esc: Cancel) "
+                        )),
+                ),
+                box_area,
+            );
+        }
+        EnvManagerSubModal::ConfirmDeleteEnv { name } => {
+            draw_confirm_delete_modal(frame, &format!("environment `{name}`"));
+        }
+        EnvManagerSubModal::ConfirmDeleteEntry { is_secret, key } => {
+            let kind = if *is_secret { "secret" } else { "variable" };
+            draw_confirm_delete_modal(frame, &format!("{kind} `{key}`"));
+        }
+        EnvManagerSubModal::EditVar {
+            original_key,
+            key,
+            value,
+            active_field,
+        } => {
+            let box_area = centered_rect(56, 30, frame.area());
+            frame.render_widget(Clear, box_area);
+            let title = if original_key.is_some() {
+                " Edit Variable (Tab: Field, Enter: Save, Esc: Cancel) "
+            } else {
+                " New Variable (Tab: Field, Enter: Save, Esc: Cancel) "
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" Key:   ", Style::default().fg(Color::Cyan)),
+                ]),
+                Line::from(vec![
+                    Span::raw(" "),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Value: ", Style::default().fg(Color::Cyan)),
+                ]),
+            ];
+            lines[0].spans.extend(render_inline_with_cursor(key, *active_field == 0));
+            lines[2].spans.extend(render_inline_with_cursor(value, *active_field == 1));
+            frame.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Green))
+                        .title(title),
+                ),
+                box_area,
+            );
+        }
+        EnvManagerSubModal::EditSecret {
+            original_key,
+            key,
+            value,
+            source,
+            active_field,
+        } => {
+            let box_area = centered_rect(60, 34, frame.area());
+            frame.render_widget(Clear, box_area);
+            let title = if original_key.is_some() {
+                " Edit Secret (Tab: Field, Enter: Save, Esc: Cancel) "
+            } else {
+                " New Secret (Tab: Field, Enter: Save, Esc: Cancel) "
+            };
+            let masked_val = TextBuffer::from_text("•".repeat(value.as_str().chars().count()));
+            let src_label = match source {
+                SecretSource::Auto => "Auto (Env -> Keyring -> .secrets.local)",
+                SecretSource::File => "File (.xmres/.secrets.local)",
+                SecretSource::Keyring => "Keyring (OS Keychain)",
+                SecretSource::Env => "Env (System env var only)",
+            };
+            let mut key_line = vec![Span::styled(" Key:    ", Style::default().fg(Color::Cyan))];
+            key_line.extend(render_inline_with_cursor(key, *active_field == 0));
+
+            let mut val_line = vec![Span::styled(" Value:  ", Style::default().fg(Color::Cyan))];
+            if *active_field == 1 {
+                val_line.extend(render_inline_with_cursor(&masked_val, true));
+            } else if value.as_str().is_empty() && original_key.is_some() {
+                val_line.push(Span::styled(
+                    "(leave empty to keep existing)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            } else {
+                val_line.extend(render_inline_with_cursor(&masked_val, false));
+            }
+
+            let src_style = if *active_field == 2 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let src_line = vec![
+                Span::styled(" Source: ", Style::default().fg(Color::Cyan)),
+                Span::styled(format!("< {src_label} >"), src_style),
+            ];
+
+            let lines = vec![
+                Line::from(key_line),
+                Line::from(""),
+                Line::from(val_line),
+                Line::from(""),
+                Line::from(src_line),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Yellow))
+                        .title(title),
+                ),
+                box_area,
+            );
+        }
+    }
+}
+
 fn draw_rename_modal(frame: &mut Frame, state: &AppState) {
     let ModalState::RenameRequest { name, editing, .. } = &state.modal else {
         return;
@@ -1241,7 +1720,7 @@ fn draw_help_modal(frame: &mut Frame) {
         Line::from("  u / b / Enter    Edit URL / Body / selected table cell or field"),
         Line::from("  a / x / d        Add / Toggle / Delete row in Headers, Query, Tests"),
         Line::from("  Left / Right     Switch Auth type (when on Auth tab)"),
-        Line::from("  e / m / E        $EDITOR / Cycle HTTP method / Cycle Environment"),
+        Line::from("  e / m / E        $EDITOR / Cycle HTTP method / Environment Manager"),
         Line::from("  r / F5           Send HTTP request (Esc cancels in-flight)"),
         Line::from(""),
         Line::from(Span::styled(

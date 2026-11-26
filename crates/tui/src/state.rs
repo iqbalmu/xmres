@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use ratatui::layout::Rect;
 use xmres_core::{
     ApiKeyLocation, AuthConfig, Collection, Environment, ExecutionResult, KeyValue, ProjectConfig,
-    RequestBody, RequestSpec,
+    RequestBody, RequestSpec, SecretSource,
 };
 use xmres_storage::recent::RecentProject;
 
@@ -222,6 +222,17 @@ impl AuthFormState {
         }
     }
 
+    pub fn active_buffer(&self) -> Option<&TextBuffer> {
+        match (self.kind, self.field_idx) {
+            (AuthKind::Bearer, 0) => Some(&self.token),
+            (AuthKind::Basic, 0) => Some(&self.username),
+            (AuthKind::Basic, 1) => Some(&self.password),
+            (AuthKind::ApiKey, 0) => Some(&self.api_key),
+            (AuthKind::ApiKey, 1) => Some(&self.api_value),
+            _ => None,
+        }
+    }
+
     pub fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
         match (self.kind, self.field_idx) {
             (AuthKind::Bearer, 0) => Some(&mut self.token),
@@ -278,6 +289,7 @@ pub enum PaletteAction {
     SaveRequest,
     RenameRequest,
     DeleteRequest,
+    ManageEnvironments,
     CycleEnvironment,
     OpenExternalEditor,
     ShowCurl,
@@ -286,7 +298,7 @@ pub enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 13] = [
+    pub const ALL: [(PaletteAction, &'static str); 14] = [
         (PaletteAction::OpenProject, "Open / Init Project (o)"),
         (
             PaletteAction::ToggleSidebar,
@@ -301,7 +313,8 @@ impl PaletteAction {
         (PaletteAction::SaveRequest, "Save Request (s / Ctrl+S)"),
         (PaletteAction::RenameRequest, "Rename Selected Request (R)"),
         (PaletteAction::DeleteRequest, "Delete Selected Request (d)"),
-        (PaletteAction::CycleEnvironment, "Switch Environment (E)"),
+        (PaletteAction::ManageEnvironments, "Manage Environments (E)"),
+        (PaletteAction::CycleEnvironment, "Cycle Environment"),
         (
             PaletteAction::OpenExternalEditor,
             "Edit Body in $EDITOR (e)",
@@ -420,9 +433,54 @@ pub fn autocomplete_path(buf: &mut TextBuffer) {
     buf.set_text(completed);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvManagerFocus {
+    EnvList,
+    Entries,
+}
+
+#[derive(Debug, Clone)]
+pub enum EnvManagerSubModal {
+    None,
+    CreateEnv {
+        name: TextBuffer,
+    },
+    RenameEnv {
+        old_name: String,
+        name: TextBuffer,
+    },
+    ConfirmDeleteEnv {
+        name: String,
+    },
+    EditVar {
+        original_key: Option<String>,
+        key: TextBuffer,
+        value: TextBuffer,
+        active_field: usize,
+    },
+    EditSecret {
+        original_key: Option<String>,
+        key: TextBuffer,
+        value: TextBuffer,
+        source: SecretSource,
+        active_field: usize,
+    },
+    ConfirmDeleteEntry {
+        is_secret: bool,
+        key: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalState {
     None,
+    EnvManager {
+        env_selected: usize,
+        entry_selected: usize,
+        focus: EnvManagerFocus,
+        sub_modal: EnvManagerSubModal,
+        error: Option<String>,
+    },
     ProjectPicker {
         cwd: PathBuf,
         browse_dir: PathBuf,
@@ -512,6 +570,8 @@ pub struct AppState {
     pub status_message: String,
     pub palette_query: String,
     pub palette_selected: usize,
+    pub var_ac_selected: usize,
+    pub var_ac_dismissed: bool,
     pub layout: LayoutMap,
     pub pending_save_request: Option<RequestSpec>,
     pub should_quit: bool,
@@ -574,6 +634,8 @@ impl AppState {
             status_message: String::new(),
             palette_query: String::new(),
             palette_selected: 0,
+            var_ac_selected: 0,
+            var_ac_dismissed: false,
             layout: LayoutMap::default(),
             pending_save_request: None,
             should_quit: false,
@@ -752,6 +814,113 @@ impl AppState {
 
     pub fn active_environment(&self) -> Option<&Environment> {
         self.environments.get(self.active_env_idx)
+    }
+
+    pub fn active_insert_buffer(&self) -> Option<&TextBuffer> {
+        if self.mode != InputMode::Insert {
+            return None;
+        }
+        if self.active_field == RequestField::Url {
+            return Some(&self.url_buf);
+        }
+        match self.request_tab {
+            RequestTab::Body => Some(&self.body_buf),
+            RequestTab::Headers | RequestTab::Query => Some(&self.kv_state.edit_buf),
+            RequestTab::Auth => self.auth_form.active_buffer(),
+            RequestTab::Tests => Some(&self.tests_edit_buf),
+        }
+    }
+
+    pub fn active_insert_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
+        if self.mode != InputMode::Insert {
+            return None;
+        }
+        if self.active_field == RequestField::Url {
+            return Some(&mut self.url_buf);
+        }
+        match self.request_tab {
+            RequestTab::Body => Some(&mut self.body_buf),
+            RequestTab::Headers | RequestTab::Query => Some(&mut self.kv_state.edit_buf),
+            RequestTab::Auth => self.auth_form.active_buffer_mut(),
+            RequestTab::Tests => Some(&mut self.tests_edit_buf),
+        }
+    }
+
+    pub fn var_autocomplete_candidates(&self) -> Option<(String, Vec<(bool, String, String)>)> {
+        if self.mode != InputMode::Insert || self.var_ac_dismissed {
+            return None;
+        }
+        let buf = self.active_insert_buffer()?;
+        let cursor = buf.cursor().min(buf.as_str().len());
+        let before = &buf.as_str()[..cursor];
+        let start = before.rfind("{{")?;
+        let after = &before[start + 2..];
+        if after.contains("}}") || after.contains('\n') {
+            return None;
+        }
+        let env = self.active_environment()?;
+        let query = after.trim_start();
+        let needle = query.strip_prefix("env.").unwrap_or(query).to_lowercase();
+
+        let mut items: Vec<(bool, String, String)> = env
+            .variables
+            .iter()
+            .filter(|(k, _)| needle.is_empty() || k.to_lowercase().contains(&needle))
+            .map(|(k, v)| (false, k.clone(), v.clone()))
+            .chain(
+                env.secrets
+                    .iter()
+                    .filter(|(k, _)| needle.is_empty() || k.to_lowercase().contains(&needle))
+                    .map(|(k, r)| (true, k.clone(), format!("•••• ({:?})", r.source))),
+            )
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if items.is_empty() {
+            return None;
+        }
+        Some((after.to_string(), items))
+    }
+
+    pub fn accept_var_autocomplete(&mut self) -> bool {
+        let Some((after, items)) = self.var_autocomplete_candidates() else {
+            return false;
+        };
+        let idx = self.var_ac_selected.min(items.len() - 1);
+        let chosen_key = items[idx].1.clone();
+        let prefix_chars = after.chars().count();
+        let insert_text = if after.trim_start().starts_with("env.") {
+            format!("env.{chosen_key}}}}}")
+        } else {
+            format!("{chosen_key}}}}}")
+        };
+        if let Some(buf) = self.active_insert_buffer_mut() {
+            for _ in 0..prefix_chars {
+                buf.backspace();
+            }
+            for c in insert_text.chars() {
+                buf.insert_char(c);
+            }
+            self.var_ac_selected = 0;
+            self.var_ac_dismissed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_env_manager(&mut self) {
+        let env_selected = if self.environments.is_empty() {
+            0
+        } else {
+            self.active_env_idx.min(self.environments.len() - 1)
+        };
+        self.modal = ModalState::EnvManager {
+            env_selected,
+            entry_selected: 0,
+            focus: EnvManagerFocus::EnvList,
+            sub_modal: EnvManagerSubModal::None,
+            error: None,
+        };
     }
 
     pub fn cycle_environment(&mut self) {

@@ -25,8 +25,8 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xmres_core::{
-    ApiKeyLocation, Collection, ExecutionResult, KeyValue, ProjectConfig, RequestSpec,
-    VariableContext, testing::evaluate_assertions,
+    ApiKeyLocation, Collection, ExecutionResult, KeyValue, ProjectConfig, RequestSpec, SecretRef,
+    SecretSource, VariableContext, testing::evaluate_assertions,
 };
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
@@ -36,8 +36,8 @@ use xmres_storage::{ProjectStore, history::HistoryStore};
 
 use crate::editor::edit_in_external_editor;
 use crate::state::{
-    AppState, AuthKind, FocusPane, InputMode, ModalState, PaletteAction, PickerView, RequestField,
-    RequestTab, autocomplete_path, load_dir_entries,
+    AppState, AuthKind, EnvManagerFocus, EnvManagerSubModal, FocusPane, InputMode, ModalState,
+    PaletteAction, PickerView, RequestField, RequestTab, autocomplete_path, load_dir_entries,
 };
 use crate::text_edit::TextBuffer;
 
@@ -377,7 +377,7 @@ fn handle_mouse(
                     active_cancel,
                 )?;
             } else if rect_contains(state.layout.env_btn, col, row) {
-                state.cycle_environment();
+                state.open_env_manager();
             } else if rect_contains(state.layout.open_btn, col, row) {
                 execute_action(
                     PaletteAction::OpenProject,
@@ -593,7 +593,47 @@ fn handle_key(
 }
 
 fn handle_insert_key(key: KeyEvent, state: &mut AppState) {
+    if let Some((_, items)) = state.var_autocomplete_candidates() {
+        match key.code {
+            KeyCode::Esc => {
+                state.var_ac_dismissed = true;
+                return;
+            }
+            KeyCode::Down => {
+                state.var_ac_selected = (state.var_ac_selected + 1) % items.len();
+                return;
+            }
+            KeyCode::Up => {
+                state.var_ac_selected = (state.var_ac_selected + items.len() - 1) % items.len();
+                return;
+            }
+            KeyCode::Tab | KeyCode::Enter => {
+                if state.accept_var_autocomplete() {
+                    if state.active_field == RequestField::TabContent
+                        && matches!(
+                            state.request_tab,
+                            RequestTab::Headers | RequestTab::Query | RequestTab::Tests
+                        )
+                    {
+                        commit_insert_cell(state);
+                    } else {
+                        state.apply_forms_to_request();
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete) {
+        state.var_ac_dismissed = false;
+        state.var_ac_selected = 0;
+    }
+
     if key.code == KeyCode::Esc {
+        state.var_ac_dismissed = false;
+        state.var_ac_selected = 0;
         commit_insert_cell(state);
         state.mode = InputMode::Normal;
         return;
@@ -783,7 +823,7 @@ fn handle_normal_key(
         KeyCode::Char('m') => {
             state.current_request.method = state.current_request.method.next();
         }
-        KeyCode::Char('E') => state.cycle_environment(),
+        KeyCode::Char('E') => state.open_env_manager(),
         KeyCode::Char('n') => {
             execute_action(
                 PaletteAction::NewRequest,
@@ -1048,6 +1088,9 @@ fn enter_edit_on_active_field(state: &mut AppState) {
 fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCtx) -> Result<()> {
     match &mut state.modal {
         ModalState::None => {}
+        ModalState::EnvManager { .. } => {
+            handle_env_manager_key(key, state, runtime);
+        }
         ModalState::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter) {
                 state.modal = ModalState::None;
@@ -1374,6 +1417,478 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
     Ok(())
 }
 
+fn next_secret_source(source: SecretSource) -> SecretSource {
+    match source {
+        SecretSource::Auto => SecretSource::File,
+        SecretSource::File => SecretSource::Keyring,
+        SecretSource::Keyring => SecretSource::Env,
+        SecretSource::Env => SecretSource::Auto,
+    }
+}
+
+fn env_entry_keys(env: &xmres_core::Environment) -> Vec<(bool, String)> {
+    let mut entries: Vec<(bool, String)> = env
+        .variables
+        .keys()
+        .map(|k| (false, k.clone()))
+        .chain(env.secrets.keys().map(|k| (true, k.clone())))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+}
+
+fn reload_environments_preserving(
+    state: &mut AppState,
+    runtime: &RuntimeCtx,
+    prefer_active: Option<&str>,
+    prefer_selected: Option<&str>,
+) -> usize {
+    if let Ok(envs) = runtime.store.list_environments() {
+        state.environments = envs;
+    }
+    if let Ok(proj) = runtime.store.load_project() {
+        state.project = proj;
+    }
+    if state.environments.is_empty() {
+        state.active_env_idx = 0;
+        return 0;
+    }
+    if let Some(name) = prefer_active
+        && let Some(idx) = state.environments.iter().position(|e| e.name == name)
+    {
+        state.active_env_idx = idx;
+    } else {
+        state.active_env_idx = state.active_env_idx.min(state.environments.len() - 1);
+    }
+    if let Some(name) = prefer_selected
+        && let Some(idx) = state.environments.iter().position(|e| e.name == name)
+    {
+        return idx;
+    }
+    state.active_env_idx.min(state.environments.len() - 1)
+}
+
+fn handle_env_manager_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCtx) {
+    let ModalState::EnvManager {
+        mut env_selected,
+        mut entry_selected,
+        mut focus,
+        mut sub_modal,
+        mut error,
+    } = std::mem::replace(&mut state.modal, ModalState::None)
+    else {
+        return;
+    };
+
+    if !state.environments.is_empty() {
+        env_selected = env_selected.min(state.environments.len() - 1);
+    } else {
+        env_selected = 0;
+    }
+
+    match &mut sub_modal {
+        EnvManagerSubModal::None => {
+            error = None;
+            let entry_count = state
+                .environments
+                .get(env_selected)
+                .map(|e| e.variables.len() + e.secrets.len())
+                .unwrap_or(0);
+            if entry_count > 0 {
+                entry_selected = entry_selected.min(entry_count - 1);
+            } else {
+                entry_selected = 0;
+            }
+
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    state.modal = ModalState::None;
+                    return;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    focus = match focus {
+                        EnvManagerFocus::EnvList => EnvManagerFocus::Entries,
+                        EnvManagerFocus::Entries => EnvManagerFocus::EnvList,
+                    };
+                }
+                KeyCode::Left | KeyCode::Char('h') => focus = EnvManagerFocus::EnvList,
+                KeyCode::Right | KeyCode::Char('l') => focus = EnvManagerFocus::Entries,
+                KeyCode::Up | KeyCode::Char('k') => match focus {
+                    EnvManagerFocus::EnvList => {
+                        env_selected = env_selected.saturating_sub(1);
+                        entry_selected = 0;
+                    }
+                    EnvManagerFocus::Entries => {
+                        entry_selected = entry_selected.saturating_sub(1);
+                    }
+                },
+                KeyCode::Down | KeyCode::Char('j') => match focus {
+                    EnvManagerFocus::EnvList => {
+                        if env_selected + 1 < state.environments.len() {
+                            env_selected += 1;
+                            entry_selected = 0;
+                        }
+                    }
+                    EnvManagerFocus::Entries => {
+                        if entry_selected + 1 < entry_count {
+                            entry_selected += 1;
+                        }
+                    }
+                },
+                _ => match focus {
+                    EnvManagerFocus::EnvList => match key.code {
+                        KeyCode::Enter => {
+                            if let Some(env) = state.environments.get(env_selected) {
+                                state.active_env_idx = env_selected;
+                                state.status_message = format!("Environment: {}", env.name);
+                            }
+                            state.modal = ModalState::None;
+                            return;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('a') => {
+                            sub_modal = EnvManagerSubModal::CreateEnv {
+                                name: TextBuffer::from_text(""),
+                            };
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            if let Some(env) = state.environments.get(env_selected) {
+                                sub_modal = EnvManagerSubModal::RenameEnv {
+                                    old_name: env.name.clone(),
+                                    name: TextBuffer::from_text(&env.name),
+                                };
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            if state.environments.len() <= 1 {
+                                error = Some(
+                                    "Cannot delete the last remaining environment".to_string(),
+                                );
+                            } else if let Some(env) = state.environments.get(env_selected) {
+                                sub_modal = EnvManagerSubModal::ConfirmDeleteEnv {
+                                    name: env.name.clone(),
+                                };
+                            }
+                        }
+                        KeyCode::Char('D') | KeyCode::Char('*') => {
+                            if let Some(env) = state.environments.get(env_selected) {
+                                let name = env.name.clone();
+                                match runtime.store.set_default_environment(&name) {
+                                    Ok(cfg) => {
+                                        state.project = cfg;
+                                        state.status_message =
+                                            format!("Default environment set to `{name}`");
+                                    }
+                                    Err(e) => error = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    EnvManagerFocus::Entries => match key.code {
+                        KeyCode::Char('a') => {
+                            if !state.environments.is_empty() {
+                                sub_modal = EnvManagerSubModal::EditVar {
+                                    original_key: None,
+                                    key: TextBuffer::from_text(""),
+                                    value: TextBuffer::from_text(""),
+                                    active_field: 0,
+                                };
+                            }
+                        }
+                        KeyCode::Char('s') => {
+                            if !state.environments.is_empty() {
+                                sub_modal = EnvManagerSubModal::EditSecret {
+                                    original_key: None,
+                                    key: TextBuffer::from_text(""),
+                                    value: TextBuffer::from_text(""),
+                                    source: SecretSource::Auto,
+                                    active_field: 0,
+                                };
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char('e') => {
+                            if let Some(env) = state.environments.get(env_selected) {
+                                let entries = env_entry_keys(env);
+                                if let Some((is_secret, k)) = entries.get(entry_selected) {
+                                    if *is_secret {
+                                        let src = env
+                                            .secrets
+                                            .get(k)
+                                            .map(|r| r.source)
+                                            .unwrap_or(SecretSource::Auto);
+                                        sub_modal = EnvManagerSubModal::EditSecret {
+                                            original_key: Some(k.clone()),
+                                            key: TextBuffer::from_text(k),
+                                            value: TextBuffer::from_text(""),
+                                            source: src,
+                                            active_field: 1,
+                                        };
+                                    } else {
+                                        let val = env.variables.get(k).cloned().unwrap_or_default();
+                                        sub_modal = EnvManagerSubModal::EditVar {
+                                            original_key: Some(k.clone()),
+                                            key: TextBuffer::from_text(k),
+                                            value: TextBuffer::from_text(val),
+                                            active_field: 1,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            if let Some(env) = state.environments.get(env_selected) {
+                                let entries = env_entry_keys(env);
+                                if let Some((is_secret, k)) = entries.get(entry_selected) {
+                                    sub_modal = EnvManagerSubModal::ConfirmDeleteEntry {
+                                        is_secret: *is_secret,
+                                        key: k.clone(),
+                                    };
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                },
+            }
+        }
+        EnvManagerSubModal::CreateEnv { name } => match key.code {
+            KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Enter => {
+                let new_name = name.as_str().trim().to_string();
+                if new_name.is_empty() {
+                    error = Some("Environment name cannot be empty".into());
+                } else if state.environments.iter().any(|e| e.name == new_name) {
+                    error = Some(format!("Environment `{new_name}` already exists"));
+                } else {
+                    let active_name = state.active_environment().map(|e| e.name.clone());
+                    let new_env = xmres_core::Environment {
+                        name: new_name.clone(),
+                        ..Default::default()
+                    };
+                    match runtime.store.save_environment(&new_env) {
+                        Ok(()) => {
+                            env_selected = reload_environments_preserving(
+                                state,
+                                runtime,
+                                active_name.as_deref(),
+                                Some(&new_name),
+                            );
+                            entry_selected = 0;
+                            sub_modal = EnvManagerSubModal::None;
+                            state.status_message = format!("Created environment `{new_name}`");
+                        }
+                        Err(e) => error = Some(e.to_string()),
+                    }
+                }
+            }
+            _ => apply_text_key(key, name, false),
+        },
+        EnvManagerSubModal::RenameEnv { old_name, name } => match key.code {
+            KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Enter => {
+                let new_name = name.as_str().trim().to_string();
+                let active_name = state.active_environment().map(|e| e.name.clone());
+                let old = old_name.clone();
+                match runtime.store.rename_environment(&old, &new_name) {
+                    Ok(renamed) => {
+                        if let Err(e) = runtime.secret_store.rename_env(&old, &renamed.name) {
+                            error = Some(e.to_string());
+                        }
+                        let prefer_active = if active_name.as_deref() == Some(old.as_str()) {
+                            Some(renamed.name.as_str())
+                        } else {
+                            active_name.as_deref()
+                        };
+                        env_selected = reload_environments_preserving(
+                            state,
+                            runtime,
+                            prefer_active,
+                            Some(&renamed.name),
+                        );
+                        sub_modal = EnvManagerSubModal::None;
+                        state.status_message =
+                            format!("Renamed `{old}` -> `{}`", renamed.name);
+                    }
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            _ => apply_text_key(key, name, false),
+        },
+        EnvManagerSubModal::ConfirmDeleteEnv { name } => match key.code {
+            KeyCode::Char('n') | KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let target = name.clone();
+                let active_name = state.active_environment().map(|e| e.name.clone());
+                match runtime.store.delete_environment(&target) {
+                    Ok(()) => {
+                        let _ = runtime.secret_store.delete_env(&target);
+                        let prefer_active = active_name
+                            .as_deref()
+                            .filter(|n| *n != target.as_str());
+                        env_selected =
+                            reload_environments_preserving(state, runtime, prefer_active, None);
+                        entry_selected = 0;
+                        sub_modal = EnvManagerSubModal::None;
+                        state.status_message = format!("Deleted environment `{target}`");
+                    }
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        sub_modal = EnvManagerSubModal::None;
+                    }
+                }
+            }
+            _ => {}
+        },
+        EnvManagerSubModal::EditVar {
+            original_key,
+            key: key_buf,
+            value: val_buf,
+            active_field,
+        } => match key.code {
+            KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                *active_field = (*active_field + 1) % 2;
+            }
+            KeyCode::Enter => {
+                let new_key = key_buf.as_str().trim().to_string();
+                let new_val = val_buf.as_str().to_string();
+                if new_key.is_empty() {
+                    error = Some("Variable key cannot be empty".into());
+                } else if let Some(env) = state.environments.get_mut(env_selected) {
+                    if let Some(orig) = original_key.as_ref()
+                        && orig != &new_key
+                    {
+                        env.variables.remove(orig);
+                    }
+                    env.variables.insert(new_key.clone(), new_val);
+                    match runtime.store.save_environment(env) {
+                        Ok(()) => {
+                            sub_modal = EnvManagerSubModal::None;
+                            state.status_message = format!("Saved variable `{new_key}`");
+                        }
+                        Err(e) => error = Some(e.to_string()),
+                    }
+                }
+            }
+            _ => {
+                if *active_field == 0 {
+                    apply_text_key(key, key_buf, false);
+                } else {
+                    apply_text_key(key, val_buf, false);
+                }
+            }
+        },
+        EnvManagerSubModal::EditSecret {
+            original_key,
+            key: key_buf,
+            value: val_buf,
+            source,
+            active_field,
+        } => match key.code {
+            KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Tab | KeyCode::Down => {
+                *active_field = (*active_field + 1) % 3;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                *active_field = (*active_field + 2) % 3;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *active_field == 2 => {
+                *source = next_secret_source(*source);
+            }
+            KeyCode::Enter => {
+                let new_key = key_buf.as_str().trim().to_string();
+                let new_val = val_buf.as_str().to_string();
+                if new_key.is_empty() {
+                    error = Some("Secret key cannot be empty".into());
+                } else if let Some(env) = state.environments.get_mut(env_selected) {
+                    if let Some(orig) = original_key.as_ref()
+                        && orig != &new_key
+                    {
+                        env.secrets.remove(orig);
+                        let _ = runtime.secret_store.remove_local(&env.name, orig);
+                    }
+                    env.secrets.insert(
+                        new_key.clone(),
+                        SecretRef {
+                            source: *source,
+                            key: None,
+                        },
+                    );
+                    let mut save_err = runtime
+                        .store
+                        .save_environment(env)
+                        .err()
+                        .map(|e| e.to_string());
+                    if save_err.is_none() && !new_val.is_empty() {
+                        let res = match *source {
+                            SecretSource::Keyring => {
+                                runtime
+                                    .secret_store
+                                    .set_keyring(&env.name, &new_key, &new_val)
+                            }
+                            SecretSource::Auto | SecretSource::File => {
+                                runtime.secret_store.set_local(&env.name, &new_key, &new_val)
+                            }
+                            SecretSource::Env => Ok(()),
+                        };
+                        if let Err(e) = res {
+                            save_err = Some(e.to_string());
+                        }
+                    }
+                    if let Some(e) = save_err {
+                        error = Some(e);
+                    } else {
+                        sub_modal = EnvManagerSubModal::None;
+                        state.status_message = format!("Saved secret `{new_key}`");
+                    }
+                }
+            }
+            _ => {
+                if *active_field == 0 {
+                    apply_text_key(key, key_buf, false);
+                } else if *active_field == 1 {
+                    apply_text_key(key, val_buf, false);
+                }
+            }
+        },
+        EnvManagerSubModal::ConfirmDeleteEntry { is_secret, key: k } => match key.code {
+            KeyCode::Char('n') | KeyCode::Esc => sub_modal = EnvManagerSubModal::None,
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let target_key = k.clone();
+                let was_secret = *is_secret;
+                if let Some(env) = state.environments.get_mut(env_selected) {
+                    if was_secret {
+                        env.secrets.remove(&target_key);
+                        let _ = runtime.secret_store.remove_local(&env.name, &target_key);
+                    } else {
+                        env.variables.remove(&target_key);
+                    }
+                    match runtime.store.save_environment(env) {
+                        Ok(()) => {
+                            entry_selected = entry_selected.saturating_sub(1);
+                            sub_modal = EnvManagerSubModal::None;
+                            state.status_message = format!("Removed `{target_key}`");
+                        }
+                        Err(e) => {
+                            error = Some(e.to_string());
+                            sub_modal = EnvManagerSubModal::None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+
+    state.modal = ModalState::EnvManager {
+        env_selected,
+        entry_selected,
+        focus,
+        sub_modal,
+        error,
+    };
+}
+
 fn finish_open_project(state: &mut AppState, runtime: &mut RuntimeCtx) -> Result<()> {
     let proj = runtime.store.load_project()?;
     let envs = runtime.store.list_environments()?;
@@ -1461,6 +1976,7 @@ fn execute_action(
                 allow_dismiss: state.project_loaded,
             };
         }
+        PaletteAction::ManageEnvironments => state.open_env_manager(),
         PaletteAction::CycleEnvironment => state.cycle_environment(),
         PaletteAction::ShowCurl => {
             state.response_tab = crate::state::ResponseTab::Curl;
@@ -1591,12 +2107,23 @@ fn execute_action(
             state.apply_forms_to_request();
             let mut ctx = VariableContext::new();
             let mut resolved_secrets = Vec::new();
+            let mut missing_secrets = Vec::new();
             if let Some(env) = state.active_environment() {
                 ctx.extend(env.variables.clone());
                 for (name, sref) in &env.secrets {
-                    if let Ok(Some(val)) = runtime.secret_store.resolve(&env.name, name, sref) {
-                        resolved_secrets.push(val.clone());
-                        ctx.insert(name.clone(), val);
+                    match runtime.secret_store.resolve(&env.name, name, sref) {
+                        Ok(Some(val)) => {
+                            resolved_secrets.push(val.clone());
+                            ctx.insert(name.clone(), val);
+                        }
+                        Ok(None) => {
+                            missing_secrets.push((name.clone(), sref.source));
+                        }
+                        Err(e) => {
+                            state.status_message =
+                                format!("Secret `{name}` error: {e}");
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1604,7 +2131,22 @@ fn execute_action(
             let resolved = match ctx.resolve_request(&state.current_request) {
                 Ok(r) => r,
                 Err(e) => {
-                    state.status_message = format!("Variable error: {e}");
+                    let msg = e.to_string();
+                    let env_name = state
+                        .active_environment()
+                        .map(|ev| ev.name.as_str())
+                        .unwrap_or("default");
+                    let hinted = missing_secrets.iter().find(|(k, _)| {
+                        msg.contains(&format!("{{{{{k}}}}}"))
+                            || msg.contains(&format!("{{{{env.{k}}}}}"))
+                    });
+                    state.status_message = if let Some((k, src)) = hinted {
+                        format!(
+                            "Secret `{k}` in `{env_name}` has no value ({src:?}) — press E to set it"
+                        )
+                    } else {
+                        format!("Variable error: {msg}")
+                    };
                     return Ok(());
                 }
             };

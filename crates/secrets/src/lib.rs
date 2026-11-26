@@ -91,6 +91,45 @@ impl CompositeSecretStore {
             .and_then(|vars| vars.get(lookup_key))
             .cloned())
     }
+
+    /// Renames an environment's local secret bucket in `.secrets.local`.
+    pub fn rename_env(&self, old_env: &str, new_env: &str) -> Result<()> {
+        if old_env == new_env {
+            return Ok(());
+        }
+        let mut map = self.read_local_map()?;
+        if let Some(old_entries) = map.remove(old_env) {
+            let target = map.entry(new_env.to_string()).or_default();
+            for (k, v) in old_entries {
+                target.entry(k).or_insert(v);
+            }
+            self.write_local_map(&map)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes an environment's local secret bucket from `.secrets.local`.
+    pub fn delete_env(&self, env_name: &str) -> Result<()> {
+        let mut map = self.read_local_map()?;
+        if map.remove(env_name).is_some() {
+            self.write_local_map(&map)?;
+        }
+        Ok(())
+    }
+
+    /// Removes a single secret key from an environment in `.secrets.local`.
+    pub fn remove_local(&self, env_name: &str, name: &str) -> Result<()> {
+        let mut map = self.read_local_map()?;
+        if let Some(vars) = map.get_mut(env_name)
+            && vars.remove(name).is_some()
+        {
+            if vars.is_empty() {
+                map.remove(env_name);
+            }
+            self.write_local_map(&map)?;
+        }
+        Ok(())
+    }
 }
 
 impl SecretStore for CompositeSecretStore {
@@ -207,5 +246,30 @@ mod tests {
         let masked = mask_headers(&headers, &[]);
         assert_eq!(masked[0].1, "***");
         assert_eq!(masked[1].1, "application/json");
+    }
+
+    #[test]
+    fn renames_and_deletes_local_env_secrets() {
+        let dir = tempdir().unwrap();
+        let store = CompositeSecretStore::new(dir.path());
+        store.set_local("staging", "token", "abc").unwrap();
+        store.rename_env("staging", "prod").unwrap();
+
+        let sref = SecretRef {
+            source: SecretSource::File,
+            key: None,
+        };
+        assert_eq!(store.resolve("staging", "token", &sref).unwrap(), None);
+        assert_eq!(
+            store.resolve("prod", "token", &sref).unwrap().as_deref(),
+            Some("abc")
+        );
+
+        store.remove_local("prod", "token").unwrap();
+        assert_eq!(store.resolve("prod", "token", &sref).unwrap(), None);
+
+        store.set_local("prod", "k2", "v2").unwrap();
+        store.delete_env("prod").unwrap();
+        assert_eq!(store.resolve("prod", "k2", &sref).unwrap(), None);
     }
 }
