@@ -868,6 +868,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
         recent,
         recent_selected,
         view,
+        editing,
         error,
         allow_dismiss,
     } = &state.modal
@@ -878,10 +879,11 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
     let area = centered_rect(82, 74, frame.area());
     frame.render_widget(Clear, area);
 
+    let mode_tag = if *editing { "INSERT" } else { "NORMAL" };
     let title = if *allow_dismiss {
-        " Open / Initialize Project (Esc to cancel) "
+        format!(" Open / Initialize Project [{mode_tag}] ")
     } else {
-        " Welcome to xmres — Open or Initialize Project "
+        format!(" Welcome to xmres — Open or Initialize Project [{mode_tag}] ")
     };
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -908,18 +910,25 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
 
     let input_active = *view == PickerView::PathInput;
     let input_style = if input_active {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(if *editing {
+            Color::Green
+        } else {
+            Color::Yellow
+        })
     } else {
         Style::default().fg(Color::DarkGray)
     };
     let mut input_spans = vec![Span::raw(" ")];
-    input_spans.extend(render_inline_with_cursor(path_input, input_active));
+    input_spans.extend(render_inline_with_cursor(
+        path_input,
+        input_active && *editing,
+    ));
     frame.render_widget(
         Paragraph::new(Line::from(input_spans)).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(input_style)
-                .title("Project Path (3) — Ctrl+Space: Autocomplete, Enter: Open"),
+                .title("[1] Project Path"),
         ),
         chunks[1],
     );
@@ -959,7 +968,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title("Recent Projects (1)"),
+                .title("[2] Recent Projects"),
         ),
         panes[0],
     );
@@ -1009,7 +1018,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 })
-                .title(format!("Browse: {} (2)", browse_dir.display())),
+                .title(format!("[3] Browse: {}", browse_dir.display())),
         ),
         panes[1],
     );
@@ -1019,9 +1028,11 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
             format!(" Error: {err}"),
             Style::default().fg(Color::Red),
         ))
+    } else if *editing {
+        Line::from(" Esc: Normal mode  •  Ctrl+Space: Autocomplete  •  Enter: Open")
     } else {
         Line::from(
-            " Tab/Shift+Tab: Switch Panel  •  Arrows: Move/Browse (Left=Up, Right=In)  •  Enter: Open  •  Ctrl+N: Init here",
+            " 1-3 / Tab: Switch Panel  •  i: Edit Path  •  Arrows: Move/Browse  •  Enter: Open  •  Ctrl+N: Init",
         )
     };
     frame.render_widget(
@@ -1035,76 +1046,106 @@ fn draw_new_request_modal(frame: &mut Frame, state: &AppState) {
         name,
         collection,
         active_field,
+        editing,
     } = &state.modal
     else {
         return;
     };
 
-    let area = centered_rect(55, 35, frame.area());
+    let mode_tag = if *editing { "INSERT" } else { "NORMAL" };
+    let area = centered_rect(58, 38, frame.area());
     frame.render_widget(Clear, area);
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(" New Request (Tab: field, Enter: Create, Esc: Cancel) ");
+        .title(format!(" New Request [{mode_tag}] "));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(3)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
         .split(inner);
 
     let name_style = if *active_field == 0 {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(if *editing {
+            Color::Green
+        } else {
+            Color::Yellow
+        })
     } else {
-        Style::default()
+        Style::default().fg(Color::DarkGray)
     };
     let col_style = if *active_field == 1 {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(if *editing {
+            Color::Green
+        } else {
+            Color::Yellow
+        })
     } else {
-        Style::default()
+        Style::default().fg(Color::DarkGray)
     };
 
     frame.render_widget(
         Paragraph::new(Line::from(render_inline_with_cursor(
             name,
-            *active_field == 0,
+            *active_field == 0 && *editing,
         )))
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(name_style)
-                .title("Request Name"),
+                .title("[1] Request Name"),
         ),
         chunks[0],
     );
     frame.render_widget(
         Paragraph::new(Line::from(render_inline_with_cursor(
             collection,
-            *active_field == 1,
+            *active_field == 1 && *editing,
         )))
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(col_style)
-                .title("Collection ID"),
+                .title("[2] Collection ID"),
         ),
         chunks[1],
+    );
+    let hint = if *editing {
+        " Esc: Normal mode  •  Enter: Confirm"
+    } else {
+        " 1-2 / Tab: Field  •  i: Edit  •  Enter: Create  •  Esc: Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::Gray)),
+        chunks[2],
     );
 }
 
 fn draw_rename_modal(frame: &mut Frame, state: &AppState) {
-    let ModalState::RenameRequest { name, .. } = &state.modal else {
+    let ModalState::RenameRequest { name, editing, .. } = &state.modal else {
         return;
     };
-    let area = centered_rect(50, 22, frame.area());
+    let mode_tag = if *editing { "INSERT" } else { "NORMAL" };
+    let area = centered_rect(52, 24, frame.area());
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(Line::from(render_inline_with_cursor(name, true))).block(
+        Paragraph::new(Line::from(render_inline_with_cursor(name, *editing))).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" Rename Request (Enter: Save, Esc: Cancel) "),
+                .border_style(Style::default().fg(if *editing {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                }))
+                .title(format!(
+                    " Rename Request [{mode_tag}] (i: Edit, Enter: Save, Esc: Back) "
+                )),
         ),
         area,
     );

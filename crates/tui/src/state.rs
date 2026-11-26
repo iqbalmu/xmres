@@ -312,9 +312,9 @@ impl PaletteAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerView {
+    PathInput,
     Recent,
     Browse,
-    PathInput,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +430,7 @@ pub enum ModalState {
         recent: Vec<RecentProject>,
         recent_selected: usize,
         view: PickerView,
+        editing: bool,
         error: Option<String>,
         allow_dismiss: bool,
     },
@@ -437,11 +438,13 @@ pub enum ModalState {
         name: TextBuffer,
         collection: TextBuffer,
         active_field: usize,
+        editing: bool,
     },
     RenameRequest {
         collection_idx: usize,
         request_idx: usize,
         name: TextBuffer,
+        editing: bool,
     },
     ConfirmDelete {
         collection_idx: usize,

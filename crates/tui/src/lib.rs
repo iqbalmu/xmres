@@ -113,6 +113,7 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
                 recent,
                 recent_selected: 0,
                 view,
+                editing: false,
                 error: None,
                 allow_dismiss: false,
             };
@@ -917,81 +918,105 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
             collection_idx,
             request_idx,
             name,
+            editing,
         } => {
             let (c_idx, r_idx) = (*collection_idx, *request_idx);
-            match key.code {
-                KeyCode::Esc => state.modal = ModalState::None,
-                KeyCode::Enter => {
-                    let new_name = name.as_str().trim().to_string();
-                    if !new_name.is_empty()
-                        && let Some(col) = state.collections.get_mut(c_idx)
-                        && let Some(req) = col.requests.get_mut(r_idx)
-                    {
-                        req.name = new_name.clone();
-                        if state.current_request.id == req.id {
-                            state.current_request.name = new_name.clone();
-                        }
-                        runtime.store.save_collection(col)?;
-                        state.status_message = format!("Renamed to `{new_name}`");
-                    }
-                    state.modal = ModalState::None;
+            if *editing {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => *editing = false,
+                    _ => apply_text_key(key, name, false),
                 }
-                _ => apply_text_key(key, name, false),
+            } else {
+                match key.code {
+                    KeyCode::Esc => state.modal = ModalState::None,
+                    KeyCode::Char('i') => *editing = true,
+                    KeyCode::Enter => {
+                        let new_name = name.as_str().trim().to_string();
+                        if !new_name.is_empty()
+                            && let Some(col) = state.collections.get_mut(c_idx)
+                            && let Some(req) = col.requests.get_mut(r_idx)
+                        {
+                            req.name = new_name.clone();
+                            if state.current_request.id == req.id {
+                                state.current_request.name = new_name.clone();
+                            }
+                            runtime.store.save_collection(col)?;
+                            state.status_message = format!("Renamed to `{new_name}`");
+                        }
+                        state.modal = ModalState::None;
+                    }
+                    _ => {}
+                }
             }
         }
         ModalState::NewRequest {
             name,
             collection,
             active_field,
-        } => match key.code {
-            KeyCode::Esc => state.modal = ModalState::None,
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                *active_field = usize::from(*active_field == 0);
-            }
-            KeyCode::Enter => {
-                let req_name = name.as_str().trim().to_string();
-                let col_id = collection.as_str().trim().to_string();
-                if !req_name.is_empty() {
-                    let col_id = if col_id.is_empty() {
-                        "default".to_string()
-                    } else {
-                        col_id
-                    };
-                    let slug = req_name
-                        .to_ascii_lowercase()
-                        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-                    let req = RequestSpec {
-                        id: slug,
-                        name: req_name,
-                        url: "{{base_url}}/".to_string(),
-                        ..Default::default()
-                    };
-                    let c_idx =
-                        if let Some(idx) = state.collections.iter().position(|c| c.id == col_id) {
-                            state.collections[idx].requests.push(req.clone());
-                            idx
-                        } else {
-                            state.collections.push(Collection {
-                                id: col_id.clone(),
-                                name: col_id,
-                                description: None,
-                                requests: vec![req.clone()],
-                            });
-                            state.collections.len() - 1
-                        };
-                    runtime.store.save_collection(&state.collections[c_idx])?;
-                    state.current_collection_idx = Some(c_idx);
-                    state.current_request = req;
-                    state.sync_forms_from_request();
-                    state.status_message = format!("Created `{}`", state.current_request.name);
+            editing,
+        } => {
+            if *editing {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => *editing = false,
+                    _ => {
+                        let target = if *active_field == 0 { name } else { collection };
+                        apply_text_key(key, target, false);
+                    }
                 }
-                state.modal = ModalState::None;
+            } else {
+                match key.code {
+                    KeyCode::Esc => state.modal = ModalState::None,
+                    KeyCode::Char('1') => *active_field = 0,
+                    KeyCode::Char('2') => *active_field = 1,
+                    KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                        *active_field = usize::from(*active_field == 0);
+                    }
+                    KeyCode::Char('i') => *editing = true,
+                    KeyCode::Enter => {
+                        let req_name = name.as_str().trim().to_string();
+                        let col_id = collection.as_str().trim().to_string();
+                        if !req_name.is_empty() {
+                            let col_id = if col_id.is_empty() {
+                                "default".to_string()
+                            } else {
+                                col_id
+                            };
+                            let slug = req_name
+                                .to_ascii_lowercase()
+                                .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                            let req = RequestSpec {
+                                id: slug,
+                                name: req_name,
+                                url: "{{base_url}}/".to_string(),
+                                ..Default::default()
+                            };
+                            let c_idx = if let Some(idx) =
+                                state.collections.iter().position(|c| c.id == col_id)
+                            {
+                                state.collections[idx].requests.push(req.clone());
+                                idx
+                            } else {
+                                state.collections.push(Collection {
+                                    id: col_id.clone(),
+                                    name: col_id,
+                                    description: None,
+                                    requests: vec![req.clone()],
+                                });
+                                state.collections.len() - 1
+                            };
+                            runtime.store.save_collection(&state.collections[c_idx])?;
+                            state.current_collection_idx = Some(c_idx);
+                            state.current_request = req;
+                            state.sync_forms_from_request();
+                            state.status_message =
+                                format!("Created `{}`", state.current_request.name);
+                        }
+                        state.modal = ModalState::None;
+                    }
+                    _ => {}
+                }
             }
-            _ => {
-                let target = if *active_field == 0 { name } else { collection };
-                apply_text_key(key, target, false);
-            }
-        },
+        }
         ModalState::ProjectPicker {
             cwd,
             browse_dir,
@@ -1001,9 +1026,36 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
             recent,
             recent_selected,
             view,
+            editing,
             error,
             allow_dismiss,
         } => {
+            if *editing {
+                match key.code {
+                    KeyCode::Esc => *editing = false,
+                    KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        autocomplete_path(path_input);
+                    }
+                    KeyCode::Enter => {
+                        *editing = false;
+                        let chosen = PathBuf::from(path_input.as_str().trim());
+                        if let Some(msg) = try_open_project(&chosen, runtime)? {
+                            *error = Some(msg);
+                        } else {
+                            let (proj, envs, cols) = (
+                                runtime.store.load_project()?,
+                                runtime.store.list_environments()?,
+                                runtime.store.list_collections()?,
+                            );
+                            state.reload_project(proj, envs, cols);
+                            state.modal = ModalState::None;
+                        }
+                    }
+                    _ => apply_text_key(key, path_input, false),
+                }
+                return Ok(());
+            }
+
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
                 let target = if *view == PickerView::Browse {
                     browse_dir.clone()
@@ -1030,13 +1082,46 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 return Ok(());
             }
 
+            // Global NORMAL-mode panel navigation inside ProjectPicker
+            match key.code {
+                KeyCode::Char('q') => {
+                    state.should_quit = true;
+                    return Ok(());
+                }
+                KeyCode::Char('1') => {
+                    *view = PickerView::PathInput;
+                    return Ok(());
+                }
+                KeyCode::Char('2') => {
+                    *view = PickerView::Recent;
+                    return Ok(());
+                }
+                KeyCode::Char('3') => {
+                    *view = PickerView::Browse;
+                    return Ok(());
+                }
+                KeyCode::Tab => {
+                    *view = match *view {
+                        PickerView::PathInput => PickerView::Recent,
+                        PickerView::Recent => PickerView::Browse,
+                        PickerView::Browse => PickerView::PathInput,
+                    };
+                    return Ok(());
+                }
+                KeyCode::BackTab => {
+                    *view = match *view {
+                        PickerView::PathInput => PickerView::Browse,
+                        PickerView::Recent => PickerView::PathInput,
+                        PickerView::Browse => PickerView::Recent,
+                    };
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             match *view {
                 PickerView::PathInput => match key.code {
-                    KeyCode::Tab => *view = PickerView::Recent,
-                    KeyCode::BackTab => *view = PickerView::Browse,
-                    KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        autocomplete_path(path_input);
-                    }
+                    KeyCode::Char('i') => *editing = true,
                     KeyCode::Enter => {
                         let chosen = PathBuf::from(path_input.as_str().trim());
                         if let Some(msg) = try_open_project(&chosen, runtime)? {
@@ -1051,15 +1136,9 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                             state.modal = ModalState::None;
                         }
                     }
-                    _ => apply_text_key(key, path_input, false),
+                    _ => {}
                 },
                 PickerView::Recent => match key.code {
-                    KeyCode::Char('q') => state.should_quit = true,
-                    KeyCode::Tab => *view = PickerView::Browse,
-                    KeyCode::BackTab => *view = PickerView::PathInput,
-                    KeyCode::Char('1') => *view = PickerView::Recent,
-                    KeyCode::Char('2') => *view = PickerView::Browse,
-                    KeyCode::Char('3') => *view = PickerView::PathInput,
                     KeyCode::Up | KeyCode::Char('k') => {
                         *recent_selected = recent_selected.saturating_sub(1);
                     }
@@ -1085,12 +1164,6 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                     _ => {}
                 },
                 PickerView::Browse => match key.code {
-                    KeyCode::Char('q') => state.should_quit = true,
-                    KeyCode::Tab => *view = PickerView::PathInput,
-                    KeyCode::BackTab => *view = PickerView::Recent,
-                    KeyCode::Char('1') => *view = PickerView::Recent,
-                    KeyCode::Char('2') => *view = PickerView::Browse,
-                    KeyCode::Char('3') => *view = PickerView::PathInput,
                     KeyCode::Up | KeyCode::Char('k') => {
                         *dir_selected = dir_selected.saturating_sub(1);
                     }
@@ -1188,6 +1261,7 @@ fn execute_action(
                 recent,
                 recent_selected: 0,
                 view,
+                editing: false,
                 error: None,
                 allow_dismiss: state.project_loaded,
             };
@@ -1208,6 +1282,7 @@ fn execute_action(
                 name: TextBuffer::from_text(format!("Request {count}")),
                 collection: TextBuffer::from_text(default_col),
                 active_field: 0,
+                editing: false,
             };
         }
         PaletteAction::RenameRequest => {
@@ -1217,6 +1292,7 @@ fn execute_action(
                     collection_idx: entry.collection_idx,
                     request_idx: entry.request_idx,
                     name: TextBuffer::from_text(&entry.request.name),
+                    editing: false,
                 };
             }
         }
