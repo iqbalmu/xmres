@@ -112,7 +112,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     } else {
         for (idx, tab) in state.tabs.iter().enumerate() {
             let is_active = idx == state.active_tab_idx;
-            let label = format!(" {} ", tab.project.name);
+            let label = format!(" {}:{} ", idx + 1, tab.project.name);
             let w = label.len() as u16;
             state.layout.project_tab_rects.push((
                 idx,
@@ -1245,7 +1245,7 @@ fn draw_help_modal(frame: &mut Frame) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  o                Open / Add Project tab"),
-        Line::from("  [ / ] / Ctrl+Tab Switch between open Project tabs"),
+        Line::from("  [ / ] / Alt+1..9 Switch between open Project tabs"),
         Line::from("  Ctrl+W           Close active Project tab"),
         Line::from("  n / s / Ctrl+S   New Request / Save Request"),
         Line::from("  R / d            Rename / Delete selected Request in Collections"),

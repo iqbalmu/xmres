@@ -407,19 +407,16 @@ fn handle_key(
         return handle_modal_key(key, state, runtime);
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Tab {
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
-            state.prev_project_tab();
-        } else {
-            state.next_project_tab();
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && let KeyCode::Char(c) = key.code
+        && let Some(digit) = c.to_digit(10)
+        && (1..=9).contains(&digit)
+    {
+        let idx = (digit - 1) as usize;
+        if idx < state.tabs.len() {
+            state.switch_project_tab(idx);
+            runtime.sync_to_root(&state.project_root);
         }
-        runtime.sync_to_root(&state.project_root);
-        return Ok(());
-    }
-
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::BackTab {
-        state.prev_project_tab();
-        runtime.sync_to_root(&state.project_root);
         return Ok(());
     }
 
