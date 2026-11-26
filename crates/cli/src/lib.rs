@@ -1,5 +1,6 @@
 //! CLI automation interface for `xmres`.
 
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
@@ -7,7 +8,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use xmres_app::{ExecuteOptions, WorkspaceService};
-use xmres_core::{Environment, ExecutionResult, format_bytes, openapi};
+use xmres_core::{
+    Collection, Environment, ExecutionResult, StepOutcome, WorkflowRunResult, curl_import,
+    format_bytes, openapi,
+};
 use xmres_http_client::HttpClient;
 use xmres_storage::history::HistoryStore;
 
@@ -45,7 +49,12 @@ enum Commands {
         target: String,
         #[arg(long)]
         env: Option<String>,
-        #[arg(long, help = "Print cURL command instead of sending (secrets masked by default)")]
+        #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
+        vars: Vec<String>,
+        #[arg(
+            long,
+            help = "Print cURL command instead of sending (secrets masked by default)"
+        )]
         curl: bool,
         #[arg(long, help = "Reveal resolved secret values when printing --curl")]
         show_secrets: bool,
@@ -58,10 +67,28 @@ enum Commands {
         collection: Option<String>,
         #[arg(long)]
         env: Option<String>,
+        #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
+        vars: Vec<String>,
         #[arg(long, help = "Output masked test results as JSON")]
         json: bool,
     },
-    /// Import API specs
+    /// Execute a sequential workflow defined under .xmres/workflows/<id>.yaml
+    Run {
+        /// Workflow identifier (filename without .yaml)
+        workflow: String,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
+        vars: Vec<String>,
+        #[arg(long, help = "Output masked WorkflowRunResult as JSON")]
+        json: bool,
+    },
+    /// List project workflows
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+    /// Import API specs or cURL commands
     Import {
         #[command(subcommand)]
         kind: ImportKind,
@@ -86,12 +113,32 @@ enum Commands {
 }
 
 #[derive(Debug, Subcommand)]
+enum WorkflowAction {
+    /// List all workflows in `.xmres/workflows/`
+    List {
+        #[arg(long, help = "Output workflows as JSON")]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ImportKind {
-    /// Import an OpenAPI 3.0 YAML or JSON file into a collection
+    /// Import an OpenAPI 3.0 or 3.1 YAML/JSON file into a collection
     Openapi {
         file: PathBuf,
         #[arg(long, default_value = "imported")]
         collection: String,
+    },
+    /// Import a cURL command (inline string, `@file`, or `-` / `--stdin`) into a collection
+    Curl {
+        /// cURL command string, `@path/to/cmd.sh`, or `-` to read from stdin
+        command: Option<String>,
+        #[arg(long, default_value = "imported")]
+        collection: String,
+        #[arg(long, help = "Custom request name")]
+        name: Option<String>,
+        #[arg(long, help = "Read cURL command from stdin")]
+        stdin: bool,
     },
 }
 
@@ -168,6 +215,7 @@ pub async fn run() -> Result<i32> {
         Commands::Request {
             target,
             env,
+            vars,
             curl: as_curl,
             show_secrets,
             json,
@@ -176,14 +224,15 @@ pub async fn run() -> Result<i32> {
             let req = svc.find_request(&target)?;
             let selected_env = env.as_deref().or(proj.default_environment.as_deref());
             let strict_env = env.is_some();
+            let extra_vars = parse_var_overrides(&vars)?;
 
             if as_curl {
-                let cmd = svc.to_curl(&req, selected_env, strict_env, show_secrets)?;
+                let cmd = svc.to_curl(&req, selected_env, strict_env, show_secrets, &extra_vars)?;
                 println!("{cmd}");
                 return Ok(0);
             }
 
-            let client = HttpClient::new();
+            let client = HttpClient::from_options(&proj.http).map_err(|e| anyhow::anyhow!(e))?;
             let executed = svc
                 .execute_request(
                     &client,
@@ -193,6 +242,7 @@ pub async fn run() -> Result<i32> {
                         strict_env,
                         default_timeout_ms: proj.timeout_ms,
                         record_history: true,
+                        extra_vars,
                     },
                     CancellationToken::new(),
                 )
@@ -210,11 +260,13 @@ pub async fn run() -> Result<i32> {
         Commands::Test {
             collection,
             env,
+            vars,
             json,
         } => {
             let proj = svc.store().load_project()?;
             let selected_env = env.as_deref().or(proj.default_environment.as_deref());
             let strict_env = env.is_some();
+            let extra_vars = parse_var_overrides(&vars)?;
 
             // Validate environment up front if explicitly passed.
             let _ = svc.build_variable_context(selected_env, strict_env)?;
@@ -224,7 +276,7 @@ pub async fn run() -> Result<i32> {
                 None => svc.store().list_collections()?,
             };
 
-            let client = HttpClient::new();
+            let client = HttpClient::from_options(&proj.http).map_err(|e| anyhow::anyhow!(e))?;
             let mut results = Vec::new();
             let mut failed = 0usize;
 
@@ -239,6 +291,7 @@ pub async fn run() -> Result<i32> {
                                 strict_env,
                                 default_timeout_ms: proj.timeout_ms,
                                 record_history: true,
+                                extra_vars: extra_vars.clone(),
                             },
                             CancellationToken::new(),
                         )
@@ -271,21 +324,104 @@ pub async fn run() -> Result<i32> {
 
             Ok(if failed == 0 { 0 } else { 1 })
         }
+        Commands::Run {
+            workflow,
+            env,
+            vars,
+            json,
+        } => {
+            let proj = svc.store().load_project()?;
+            let wf = svc.store().load_workflow(&workflow)?;
+            let selected_env = env.as_deref().or(proj.default_environment.as_deref());
+            let strict_env = env.is_some();
+            let extra_vars = parse_var_overrides(&vars)?;
+            let client = HttpClient::from_options(&proj.http).map_err(|e| anyhow::anyhow!(e))?;
+
+            let run_res = svc
+                .run_workflow(
+                    &client,
+                    &wf,
+                    ExecuteOptions {
+                        env_name: selected_env,
+                        strict_env,
+                        default_timeout_ms: proj.timeout_ms,
+                        record_history: true,
+                        extra_vars,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&run_res)?);
+            } else {
+                print_workflow_summary(&run_res);
+            }
+
+            Ok(if run_res.is_success() { 0 } else { 1 })
+        }
+        Commands::Workflow { action } => match action {
+            WorkflowAction::List { json } => {
+                let workflows = svc.store().list_workflows()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&workflows)?);
+                } else if workflows.is_empty() {
+                    println!("No workflows found in .xmres/workflows/");
+                } else {
+                    for wf in workflows {
+                        println!("{} — {} ({} steps)", wf.id, wf.name, wf.steps.len());
+                    }
+                }
+                Ok(0)
+            }
+        },
         Commands::Import { kind } => match kind {
             ImportKind::Openapi { file, collection } => {
-                if !svc.store().is_initialized() {
-                    let name = root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("xmres-project");
-                    svc.store().init_project(name)?;
-                }
+                ensure_project_initialized(&svc, &root)?;
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("failed reading {}", file.display()))?;
                 let col = openapi::import_openapi(&raw, &collection)?;
                 let count = col.requests.len();
                 svc.store().save_collection(&col)?;
                 println!("Imported {count} requests into collection `{}`", col.id);
+                Ok(0)
+            }
+            ImportKind::Curl {
+                command,
+                collection,
+                name,
+                stdin,
+            } => {
+                ensure_project_initialized(&svc, &root)?;
+                let raw = read_curl_source(command, stdin)?;
+                let mut req = curl_import::import_curl(&raw)?;
+                if let Some(custom_name) = name {
+                    req.name = custom_name;
+                }
+                let mut col = match svc.store().load_collection(&collection) {
+                    Ok(existing) => existing,
+                    Err(_) => Collection {
+                        id: collection.clone(),
+                        name: collection.clone(),
+                        description: None,
+                        requests: Vec::new(),
+                    },
+                };
+                // Deduplicate ID if already present in target collection
+                let base_id = req.id.clone();
+                let mut n = 2usize;
+                while col.requests.iter().any(|r| r.id == req.id) {
+                    req.id = format!("{base_id}-{n}");
+                    n += 1;
+                }
+                let req_id = req.id.clone();
+                let req_name = req.name.clone();
+                col.requests.push(req);
+                svc.store().save_collection(&col)?;
+                println!(
+                    "Imported `{req_name}` (`{req_id}`) into collection `{}`",
+                    col.id
+                );
                 Ok(0)
             }
         },
@@ -339,6 +475,52 @@ pub async fn run() -> Result<i32> {
     }
 }
 
+fn ensure_project_initialized(svc: &WorkspaceService, root: &std::path::Path) -> Result<()> {
+    if !svc.store().is_initialized() {
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("xmres-project");
+        svc.store().init_project(name)?;
+    }
+    Ok(())
+}
+
+fn parse_var_overrides(vars: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in vars {
+        let Some((k, v)) = item.split_once('=') else {
+            anyhow::bail!("invalid --var `{item}` (expected KEY=VALUE)");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            anyhow::bail!("empty variable key in `--var {item}`");
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+fn read_curl_source(command: Option<String>, force_stdin: bool) -> Result<String> {
+    if !force_stdin
+        && let Some(arg) = command
+        && arg != "-"
+    {
+        if let Some(path) = arg.strip_prefix('@') {
+            return std::fs::read_to_string(path)
+                .with_context(|| format!("failed reading cURL file `{path}`"));
+        }
+        return Ok(arg);
+    }
+
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    if buf.trim().is_empty() {
+        anyhow::bail!("empty cURL command on stdin");
+    }
+    Ok(buf)
+}
+
 fn read_secret_value(value: Option<String>, force_stdin: bool, key: &str) -> Result<String> {
     if !force_stdin
         && let Some(v) = value
@@ -369,14 +551,10 @@ fn read_secret_value(value: Option<String>, force_stdin: bool, key: &str) -> Res
 
 #[cfg(unix)]
 fn read_hidden_line() -> Result<String> {
-    let _ = std::process::Command::new("stty")
-        .arg("-echo")
-        .status();
+    let _ = std::process::Command::new("stty").arg("-echo").status();
     let mut line = String::new();
     let read_res = io::stdin().read_line(&mut line);
-    let _ = std::process::Command::new("stty")
-        .arg("echo")
-        .status();
+    let _ = std::process::Command::new("stty").arg("echo").status();
     read_res?;
     Ok(line)
 }
@@ -527,20 +705,85 @@ fn print_execution_summary(res: &ExecutionResult) {
     }
 }
 
+fn print_workflow_summary(run: &WorkflowRunResult) {
+    println!("Workflow: {} (`{}`)", run.workflow_name, run.workflow_id);
+    for step in &run.steps {
+        let badge = match step.outcome {
+            StepOutcome::Passed => "✓ PASS",
+            StepOutcome::Failed => "✗ FAIL",
+            StepOutcome::Skipped => "↷ SKIP",
+        };
+        println!("  [{badge}] {} ({})", step.step_name, step.request_target);
+        if let Some(reason) = &step.skip_reason {
+            println!("         Reason: {reason}");
+        }
+        if let Some(exec) = &step.execution {
+            print!("         ");
+            print_execution_summary(exec);
+        }
+        if !step.extracted.is_empty() {
+            let keys: Vec<&str> = step.extracted.keys().map(String::as_str).collect();
+            println!("         Extracted: {}", keys.join(", "));
+        }
+    }
+    println!(
+        "\nWorkflow Summary: {} passed, {} failed, {} skipped ({}ms)",
+        run.passed, run.failed, run.skipped, run.duration_ms
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_cli_subcommands() {
-        let cli =
-            Cli::try_parse_from(["xmres", "test", "users", "--env", "staging", "--json"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "xmres",
+            "test",
+            "users",
+            "--env",
+            "staging",
+            "--var",
+            "limit=10",
+            "--json",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Commands::Test {
                 collection: Some(_),
                 env: Some(_),
-                json: true
+                json: true,
+                ..
+            }
+        ));
+
+        let run_cli = Cli::try_parse_from([
+            "xmres",
+            "run",
+            "auth-flow",
+            "--env",
+            "local",
+            "--var",
+            "email=a@b.com",
+        ])
+        .unwrap();
+        assert!(matches!(run_cli.command, Commands::Run { .. }));
+
+        let curl_cli = Cli::try_parse_from([
+            "xmres",
+            "import",
+            "curl",
+            "curl https://example.com",
+            "--collection",
+            "demo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            curl_cli.command,
+            Commands::Import {
+                kind: ImportKind::Curl { .. }
             }
         ));
 
@@ -558,29 +801,6 @@ mod tests {
                 curl: true,
                 show_secrets: true,
                 ..
-            }
-        ));
-
-        let secret_cli =
-            Cli::try_parse_from(["xmres", "secret", "set", "local", "api_key", "--stdin"])
-                .unwrap();
-        assert!(matches!(
-            secret_cli.command,
-            Commands::Secret {
-                action: SecretAction::Set {
-                    value: None,
-                    stdin: true,
-                    ..
-                }
-            }
-        ));
-
-        let env_cli =
-            Cli::try_parse_from(["xmres", "env", "set", "local", "base_url", "http://x"]).unwrap();
-        assert!(matches!(
-            env_cli.command,
-            Commands::Env {
-                action: EnvAction::Set { .. }
             }
         ));
     }

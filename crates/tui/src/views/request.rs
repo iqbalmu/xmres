@@ -251,6 +251,11 @@ fn draw_body_tab(
         ));
     } else if body_kind == BodyKind::FormUrlEncoded {
         bar_spans.push(Span::styled(" key=value per line", theme.muted_style()));
+    } else if body_kind == BodyKind::Multipart {
+        bar_spans.push(Span::styled(
+            " field=value or file=@path per line",
+            theme.muted_style(),
+        ));
     }
 
     frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use xmres_core::{Collection, Environment, ProjectConfig};
+use xmres_core::{Collection, Environment, ProjectConfig, Workflow};
 
 use crate::fs_util::atomic_write;
 
@@ -292,6 +292,49 @@ impl ProjectStore {
         let mut clean = col.clone();
         clean.id = trimmed.to_string();
         let path = self.collections_dir().join(format!("{trimmed}.yaml"));
+        atomic_write(&path, serde_yaml_ng::to_string(&clean)?.as_bytes(), false)?;
+        Ok(())
+    }
+
+    pub fn list_workflows(&self) -> Result<Vec<Workflow>> {
+        let dir = self.workflows_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut workflows: Vec<Workflow> = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if is_yaml(&path) {
+                let raw = fs::read_to_string(&path)?;
+                workflows.push(serde_yaml_ng::from_str(&raw)?);
+            }
+        }
+        workflows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(workflows)
+    }
+
+    pub fn load_workflow(&self, id: &str) -> Result<Workflow> {
+        let trimmed = id.trim();
+        validate_safe_name(trimmed, "workflow")?;
+        let yaml = self.workflows_dir().join(format!("{trimmed}.yaml"));
+        let yml = self.workflows_dir().join(format!("{trimmed}.yml"));
+        let path = if yaml.exists() {
+            yaml
+        } else if yml.exists() {
+            yml
+        } else {
+            return Err(StorageError::NotFound(format!("workflow `{trimmed}`")));
+        };
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_yaml_ng::from_str(&raw)?)
+    }
+
+    pub fn save_workflow(&self, wf: &Workflow) -> Result<()> {
+        let trimmed = wf.id.trim();
+        validate_safe_name(trimmed, "workflow")?;
+        let mut clean = wf.clone();
+        clean.id = trimmed.to_string();
+        let path = self.workflows_dir().join(format!("{trimmed}.yaml"));
         atomic_write(&path, serde_yaml_ng::to_string(&clean)?.as_bytes(), false)?;
         Ok(())
     }

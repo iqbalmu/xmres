@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -9,8 +9,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xmres_core::{
     ApiKeyLocation, AuthConfig, Collection, Environment, ExecutionResult, HttpMethod, KeyValue,
-    ProjectConfig, RequestBody, RequestSpec, SecretSource,
+    MultipartField, ProjectConfig, RequestBody, RequestSpec, SecretSource,
 };
+use xmres_http_client::HttpClient;
 use xmres_storage::history::HistoryEntry;
 use xmres_storage::recent::RecentProject;
 
@@ -118,14 +119,16 @@ pub enum BodyKind {
     None,
     Json,
     FormUrlEncoded,
+    Multipart,
     Raw,
 }
 
 impl BodyKind {
-    pub const ALL: [BodyKind; 4] = [
+    pub const ALL: [BodyKind; 5] = [
         BodyKind::None,
         BodyKind::Json,
         BodyKind::FormUrlEncoded,
+        BodyKind::Multipart,
         BodyKind::Raw,
     ];
 
@@ -134,6 +137,7 @@ impl BodyKind {
             BodyKind::None => "None",
             BodyKind::Json => "JSON",
             BodyKind::FormUrlEncoded => "Form",
+            BodyKind::Multipart => "Multipart",
             BodyKind::Raw => "Raw",
         }
     }
@@ -151,9 +155,9 @@ impl BodyKind {
     pub fn editor_extension(self) -> &'static str {
         match self {
             BodyKind::Json => "json",
-            BodyKind::FormUrlEncoded => "txt",
-            BodyKind::Raw => "txt",
-            BodyKind::None => "txt",
+            BodyKind::FormUrlEncoded | BodyKind::Multipart | BodyKind::Raw | BodyKind::None => {
+                "txt"
+            }
         }
     }
 }
@@ -704,6 +708,8 @@ pub struct WorkspaceTab {
     pub loading_started: Option<Instant>,
     pub cancel_token: Option<CancellationToken>,
     pub response_cache: Option<CachedResponseView>,
+    pub chained_vars: BTreeMap<String, String>,
+    pub http_client: HttpClient,
 }
 
 impl WorkspaceTab {
@@ -713,6 +719,7 @@ impl WorkspaceTab {
         environments: Vec<Environment>,
         collections: Vec<Collection>,
     ) -> Self {
+        let http_client = HttpClient::from_options(&project.http).unwrap_or_default();
         let active_env_idx = project
             .default_environment
             .as_deref()
@@ -775,6 +782,8 @@ impl WorkspaceTab {
             loading_started: None,
             cancel_token: None,
             response_cache: None,
+            chained_vars: BTreeMap::new(),
+            http_client,
         };
         tab.sync_forms_from_request();
         tab
@@ -919,6 +928,26 @@ impl WorkspaceTab {
                     .join("\n");
                 self.body_buf.set_text(text);
             }
+            RequestBody::Multipart(fields) => {
+                self.body_kind = BodyKind::Multipart;
+                let text = fields
+                    .iter()
+                    .filter(|f| f.enabled)
+                    .map(|f| {
+                        let val = if f.is_file {
+                            format!("@{}", f.value)
+                        } else {
+                            f.value.clone()
+                        };
+                        match &f.content_type {
+                            Some(ct) if !ct.is_empty() => format!("{}={val};type={ct}", f.name),
+                            _ => format!("{}={val}", f.name),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.body_buf.set_text(text);
+            }
         }
         self.body_scroll = 0;
         self.auth_form = AuthFormState::from_config(&self.current_request.auth);
@@ -957,6 +986,45 @@ impl WorkspaceTab {
                     })
                     .collect();
                 RequestBody::FormUrlEncoded(items)
+            }
+            BodyKind::Multipart => {
+                let fields = body_str
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        let (name, rhs) = line
+                            .split_once('=')
+                            .map(|(k, v)| (k.trim(), v.trim()))
+                            .unwrap_or((line.trim(), ""));
+                        let (val_part, content_type) = if let Some((v, ct)) = rhs.split_once(";type=")
+                        {
+                            let ct = ct.trim();
+                            (
+                                v,
+                                if ct.is_empty() {
+                                    None
+                                } else {
+                                    Some(ct.to_string())
+                                },
+                            )
+                        } else {
+                            (rhs, None)
+                        };
+                        let (is_file, value) = if let Some(path) = val_part.strip_prefix('@') {
+                            (true, path.to_string())
+                        } else {
+                            (false, val_part.to_string())
+                        };
+                        MultipartField {
+                            name: name.to_string(),
+                            value,
+                            is_file,
+                            content_type,
+                            enabled: true,
+                        }
+                    })
+                    .collect();
+                RequestBody::Multipart(fields)
             }
         };
         self.current_request.auth = self.auth_form.to_config();

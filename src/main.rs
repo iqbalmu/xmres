@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-const CLI_SUBCOMMANDS: [&str; 8] = [
-    "init", "request", "test", "import", "history", "secret", "env", "help",
+const CLI_SUBCOMMANDS: [&str; 10] = [
+    "init", "request", "test", "run", "workflow", "import", "history", "secret", "env", "help",
 ];
 
 #[derive(Debug, PartialEq, Eq)]

@@ -299,3 +299,32 @@ fn modals_render_cleanly_on_short_terminals() {
     terminal.draw(|f| views::draw(f, &mut state)).unwrap();
     assert!(buffer_text(&terminal).contains("Execution History"));
 }
+
+#[test]
+fn multipart_body_roundtrips_and_renders_in_tui() {
+    let mut state = sample_state();
+    let tab = state.tab_mut();
+    tab.request_tab = RequestTab::Body;
+    tab.body_kind = BodyKind::Multipart;
+    tab.body_buf
+        .set_text("title=Invoice\nfile=@./invoice.pdf;type=application/pdf");
+    tab.apply_forms_to_request();
+
+    let RequestBody::Multipart(fields) = &state.tab().current_request.body else {
+        panic!("expected RequestBody::Multipart");
+    };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "title");
+    assert!(!fields[0].is_file);
+    assert_eq!(fields[1].name, "file");
+    assert!(fields[1].is_file);
+    assert_eq!(fields[1].value, "./invoice.pdf");
+    assert_eq!(fields[1].content_type.as_deref(), Some("application/pdf"));
+
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| views::draw(f, &mut state)).unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("Multipart"));
+    assert!(rendered.contains("file=@./invoice.pdf"));
+}

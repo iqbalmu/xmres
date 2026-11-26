@@ -138,6 +138,24 @@ where
                 parts.push(format!("--data-urlencode {}", shell_quote(&pair)));
             }
         }
+        NormalizedBody::Multipart(fields) => {
+            for f in fields {
+                let val = if f.is_file {
+                    format!("@{}", f.value)
+                } else if redact_auth {
+                    mask_fn(&f.value)
+                } else {
+                    f.value
+                };
+                let mut expr = format!("{}={val}", if redact_auth { mask_fn(&f.name) } else { f.name });
+                if let Some(ct) = f.content_type
+                    && !ct.trim().is_empty()
+                {
+                    expr.push_str(&format!(";type={ct}"));
+                }
+                parts.push(format!("-F {}", shell_quote(&expr)));
+            }
+        }
     }
 
     parts.join(" \\\n  ")

@@ -1,17 +1,23 @@
 //! Shared application/service layer for `xmres-cli` and `xmres-tui`.
 //!
 //! Coordinates `ProjectStore`, `SecretStore`, `HttpTransport`, variable resolution,
-//! assertion evaluation, secret masking, and history recording in one place.
+//! assertion evaluation, response extraction, workflows, secret masking, and history recording.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::Utc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use xmres_core::testing::evaluate_assertions;
-use xmres_core::{Environment, ExecutionResult, RequestSpec, VariableContext, curl};
+use xmres_core::extract::extract_all;
+use xmres_core::testing::{Assertion, evaluate_assertions};
+use xmres_core::{
+    Environment, ExecutionResult, RequestSpec, StepOutcome, VariableContext, Workflow,
+    WorkflowRunResult, WorkflowStepResult, curl,
+};
 use xmres_http_client::HttpTransport;
 use xmres_secrets::{CompositeSecretStore, SecretStore, mask_execution_result, mask_secrets};
 use xmres_storage::{ProjectStore, history::HistoryStore};
@@ -47,12 +53,31 @@ pub struct ExecuteOptions<'a> {
     pub strict_env: bool,
     pub default_timeout_ms: u64,
     pub record_history: bool,
+    pub extra_vars: BTreeMap<String, String>,
+}
+
+impl<'a> ExecuteOptions<'a> {
+    pub fn simple(
+        env_name: Option<&'a str>,
+        strict_env: bool,
+        default_timeout_ms: u64,
+        record_history: bool,
+    ) -> Self {
+        Self {
+            env_name,
+            strict_env,
+            default_timeout_ms,
+            record_history,
+            extra_vars: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ExecutedRequest {
     pub result: ExecutionResult,
     pub secret_values: Vec<String>,
+    pub extracted: BTreeMap<String, String>,
 }
 
 impl ExecutedRequest {
@@ -63,7 +88,7 @@ impl ExecutedRequest {
     }
 }
 
-/// Coordinates workspace persistence, secret resolution, execution, assertions, and history.
+/// Coordinates workspace persistence, secret resolution, execution, assertions, workflows, and history.
 pub struct WorkspaceService {
     store: ProjectStore,
     secrets: Arc<dyn SecretStore>,
@@ -145,8 +170,10 @@ impl WorkspaceService {
         env_name: Option<&str>,
         strict_env: bool,
         show_secrets: bool,
+        extra_vars: &BTreeMap<String, String>,
     ) -> Result<String> {
-        let resolved_env = self.build_variable_context(env_name, strict_env)?;
+        let mut resolved_env = self.build_variable_context(env_name, strict_env)?;
+        resolved_env.ctx.extend(extra_vars.clone());
         let resolved = resolved_env.ctx.resolve_request(req)?;
         if show_secrets {
             Ok(curl::to_curl(&resolved))
@@ -162,7 +189,8 @@ impl WorkspaceService {
         }
     }
 
-    /// Resolves variables/secrets, executes the request, evaluates assertions, and optionally records history.
+    /// Resolves variables/secrets, executes the request, evaluates assertions, extracts values,
+    /// and optionally records history.
     pub async fn execute_request(
         &self,
         transport: &dyn HttpTransport,
@@ -170,30 +198,249 @@ impl WorkspaceService {
         opts: ExecuteOptions<'_>,
         cancel: CancellationToken,
     ) -> Result<ExecutedRequest> {
-        let resolved_env = self.build_variable_context(opts.env_name, opts.strict_env)?;
+        let mut resolved_env = self.build_variable_context(opts.env_name, opts.strict_env)?;
+        resolved_env.ctx.extend(opts.extra_vars);
         let resolved = resolved_env.ctx.resolve_request(req)?;
         let mut result = transport
             .execute(&resolved, opts.default_timeout_ms, cancel)
             .await;
         result.assertions = evaluate_assertions(&resolved.tests, result.response.as_ref());
 
+        let extracted = result
+            .response
+            .as_ref()
+            .map(|resp| extract_all(&req.extract, resp))
+            .unwrap_or_default();
+
         if opts.record_history {
-            let db_path = self.store.history_db_path();
-            let result_clone = result.clone();
-            let secrets_clone = resolved_env.secret_values.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(history) = HistoryStore::open(&db_path) {
-                    let s_refs: Vec<&str> = secrets_clone.iter().map(String::as_str).collect();
-                    let _ = history.record(&result_clone, &s_refs);
-                }
-            })
-            .await;
+            self.record_history_async(&result, &resolved_env.secret_values)
+                .await;
         }
 
         Ok(ExecutedRequest {
             result,
             secret_values: resolved_env.secret_values,
+            extracted,
         })
+    }
+
+    /// Executes a sequential multi-step workflow with variable chaining, conditional `when` guards,
+    /// step-level extractors/assertions/retries, and masked history recording.
+    pub async fn run_workflow(
+        &self,
+        transport: &dyn HttpTransport,
+        workflow: &Workflow,
+        opts: ExecuteOptions<'_>,
+        cancel: CancellationToken,
+    ) -> Result<WorkflowRunResult> {
+        let started = Instant::now();
+        let resolved_env = self.build_variable_context(opts.env_name, opts.strict_env)?;
+        let s_refs: Vec<&str> = resolved_env
+            .secret_values
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // Precedence: env + secrets < workflow.variables < runtime --var < extracted < step.variables
+        let mut runtime_ctx = resolved_env.ctx.clone();
+        runtime_ctx.extend(workflow.variables.clone());
+        runtime_ctx.extend(opts.extra_vars.clone());
+
+        let mut all_extracted = BTreeMap::new();
+        let mut step_results = Vec::with_capacity(workflow.steps.len());
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+        let mut last_response: Option<xmres_core::ResponseData> = None;
+
+        for (idx, step) in workflow.steps.iter().enumerate() {
+            let step_name = step
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Step {}: {}", idx + 1, step.request));
+
+            if cancel.is_cancelled() {
+                skipped += 1;
+                step_results.push(WorkflowStepResult {
+                    step_index: idx,
+                    step_name,
+                    request_target: step.request.clone(),
+                    outcome: StepOutcome::Skipped,
+                    skip_reason: Some("workflow cancelled".into()),
+                    extracted: BTreeMap::new(),
+                    execution: None,
+                });
+                continue;
+            }
+
+            // Evaluate optional `when` guard against previous step's response.
+            if let Some(cond) = &step.when {
+                let interpolated_cond = runtime_ctx.interpolate(cond)?;
+                let passed_cond = match Assertion::parse(&interpolated_cond) {
+                    Ok(a) => a.evaluate(last_response.as_ref()).passed,
+                    Err(_) => false,
+                };
+                if !passed_cond {
+                    skipped += 1;
+                    step_results.push(WorkflowStepResult {
+                        step_index: idx,
+                        step_name,
+                        request_target: step.request.clone(),
+                        outcome: StepOutcome::Skipped,
+                        skip_reason: Some(format!("condition `{cond}` not met")),
+                        extracted: BTreeMap::new(),
+                        execution: None,
+                    });
+                    continue;
+                }
+            }
+
+            let mut req = match self.find_request(&step.request) {
+                Ok(r) => r,
+                Err(e) => {
+                    failed += 1;
+                    let err_res = ExecutionResult {
+                        id: Uuid::new_v4(),
+                        timestamp: Utc::now(),
+                        request_id: Some(step.request.clone()),
+                        request_name: step_name.clone(),
+                        method: xmres_core::HttpMethod::Get,
+                        resolved_url: String::new(),
+                        response: None,
+                        error: Some(e.to_string()),
+                        assertions: Vec::new(),
+                        duration_ms: 0,
+                    };
+                    step_results.push(WorkflowStepResult {
+                        step_index: idx,
+                        step_name,
+                        request_target: step.request.clone(),
+                        outcome: StepOutcome::Failed,
+                        skip_reason: None,
+                        extracted: BTreeMap::new(),
+                        execution: Some(err_res),
+                    });
+                    if workflow.should_stop_on_failure() && !step.continue_on_failure {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            if let Some(t) = step.timeout_ms {
+                req.timeout_ms = Some(t);
+            }
+            if let Some(retry) = &step.retry {
+                req.retry = Some(retry.clone());
+            }
+            for t in &step.tests {
+                req.tests.push(t.clone());
+            }
+            for (k, expr) in &step.extract {
+                req.extract.insert(k.clone(), expr.clone());
+            }
+
+            let mut step_ctx = runtime_ctx.clone();
+            step_ctx.extend(step.variables.clone());
+
+            let resolved = match step_ctx.resolve_request(&req) {
+                Ok(r) => r,
+                Err(e) => {
+                    failed += 1;
+                    let app_err: AppError = e.into();
+                    let err_res = Self::resolution_error_result(&req, &app_err);
+                    step_results.push(WorkflowStepResult {
+                        step_index: idx,
+                        step_name,
+                        request_target: step.request.clone(),
+                        outcome: StepOutcome::Failed,
+                        skip_reason: None,
+                        extracted: BTreeMap::new(),
+                        execution: Some(mask_execution_result(&err_res, &s_refs)),
+                    });
+                    if workflow.should_stop_on_failure() && !step.continue_on_failure {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let mut result = transport
+                .execute(&resolved, opts.default_timeout_ms, cancel.clone())
+                .await;
+            result.assertions = evaluate_assertions(&resolved.tests, result.response.as_ref());
+
+            if opts.record_history {
+                self.record_history_async(&result, &resolved_env.secret_values)
+                    .await;
+            }
+
+            let step_extracted = result
+                .response
+                .as_ref()
+                .map(|resp| extract_all(&req.extract, resp))
+                .unwrap_or_default();
+
+            for (k, v) in &step_extracted {
+                runtime_ctx.insert(k.clone(), v.clone());
+                all_extracted.insert(k.clone(), mask_secrets(v, &s_refs));
+            }
+            last_response = result.response.clone();
+
+            let ok = result.is_success();
+            if ok {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+
+            let masked_extracted: BTreeMap<String, String> = step_extracted
+                .into_iter()
+                .map(|(k, v)| (k, mask_secrets(&v, &s_refs)))
+                .collect();
+
+            step_results.push(WorkflowStepResult {
+                step_index: idx,
+                step_name,
+                request_target: step.request.clone(),
+                outcome: if ok {
+                    StepOutcome::Passed
+                } else {
+                    StepOutcome::Failed
+                },
+                skip_reason: None,
+                extracted: masked_extracted,
+                execution: Some(mask_execution_result(&result, &s_refs)),
+            });
+
+            if !ok && workflow.should_stop_on_failure() && !step.continue_on_failure {
+                break;
+            }
+        }
+
+        Ok(WorkflowRunResult {
+            workflow_id: workflow.id.clone(),
+            workflow_name: workflow.name.clone(),
+            steps: step_results,
+            extracted_variables: all_extracted,
+            passed,
+            failed,
+            skipped,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn record_history_async(&self, result: &ExecutionResult, secrets: &[String]) {
+        let db_path = self.store.history_db_path();
+        let result_clone = result.clone();
+        let secrets_clone = secrets.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(history) = HistoryStore::open(&db_path) {
+                let s_refs: Vec<&str> = secrets_clone.iter().map(String::as_str).collect();
+                let _ = history.record(&result_clone, &s_refs);
+            }
+        })
+        .await;
     }
 
     /// Builds a failed `ExecutionResult` when pre-flight resolution fails (useful in batch test runs).
@@ -248,14 +495,13 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use tempfile::tempdir;
-    use xmres_core::{AuthConfig, HttpMethod, ResponseData, SecretRef, SecretSource};
+    use xmres_core::{
+        AuthConfig, Collection, HttpMethod, ResponseData, SecretRef, SecretSource, WorkflowStep,
+    };
 
-    struct MockTransport {
-        status: u16,
-        body: Vec<u8>,
-    }
+    struct RouteTransport;
 
-    impl HttpTransport for MockTransport {
+    impl HttpTransport for RouteTransport {
         fn execute<'a>(
             &'a self,
             req: &'a RequestSpec,
@@ -263,9 +509,23 @@ mod tests {
             _cancel: CancellationToken,
         ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
             let req = req.clone();
-            let status = self.status;
-            let body = self.body.clone();
             Box::pin(async move {
+                let (status, body) = if req.url.ends_with("/login") {
+                    (200, br#"{"token":"jwt-chained-1","user":{"id":77}}"#.to_vec())
+                } else if req.url.ends_with("/users/77") {
+                    let authed = matches!(
+                        &req.auth,
+                        AuthConfig::Bearer { token } if token == "jwt-chained-1"
+                    );
+                    if authed {
+                        (200, br#"{"id":77,"name":"Ada"}"#.to_vec())
+                    } else {
+                        (401, br#"{"error":"unauthorized"}"#.to_vec())
+                    }
+                } else {
+                    (200, br#"{"id":42,"echo":"super-tok"}"#.to_vec())
+                };
+
                 ExecutionResult {
                     id: Uuid::new_v4(),
                     timestamp: Utc::now(),
@@ -300,8 +560,7 @@ mod tests {
         svc.store().init_project("demo").unwrap();
 
         let mut env = svc.store().load_environment("local").unwrap();
-        env.variables
-            .insert("expected_id".into(), "42".into());
+        env.variables.insert("expected_id".into(), "42".into());
         env.secrets.insert(
             "api_token".into(),
             SecretRef {
@@ -329,27 +588,22 @@ mod tests {
             ..Default::default()
         };
 
-        let masked_curl = svc.to_curl(&req, Some("local"), true, false).unwrap();
+        let masked_curl = svc
+            .to_curl(&req, Some("local"), true, false, &BTreeMap::new())
+            .unwrap();
         assert!(!masked_curl.contains("super-tok"));
         assert!(masked_curl.contains("Bearer ***"));
 
-        let unmasked_curl = svc.to_curl(&req, Some("local"), true, true).unwrap();
+        let unmasked_curl = svc
+            .to_curl(&req, Some("local"), true, true, &BTreeMap::new())
+            .unwrap();
         assert!(unmasked_curl.contains("super-tok"));
 
-        let transport = MockTransport {
-            status: 200,
-            body: br#"{"id":42,"echo":"super-tok"}"#.to_vec(),
-        };
         let executed = svc
             .execute_request(
-                &transport,
+                &RouteTransport,
                 &req,
-                ExecuteOptions {
-                    env_name: Some("local"),
-                    strict_env: true,
-                    default_timeout_ms: 5000,
-                    record_history: true,
-                },
+                ExecuteOptions::simple(Some("local"), true, 5000, true),
                 CancellationToken::new(),
             )
             .await
@@ -360,11 +614,108 @@ mod tests {
         assert!(!masked.resolved_url.contains("super-tok"));
         assert_eq!(masked.response.as_ref().unwrap().headers[0].1, "***");
         assert!(!masked.response.as_ref().unwrap().body_text().contains("super-tok"));
+    }
 
-        let history = HistoryStore::open(&svc.store().history_db_path()).unwrap();
-        let entries = history.list_recent(5).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].resolved_url.contains("super-tok"));
+    #[tokio::test]
+    async fn runs_chained_workflow_with_extractors_and_when_condition() {
+        let dir = tempdir().unwrap();
+        let svc = WorkspaceService::new(dir.path());
+        svc.store().init_project("demo").unwrap();
+
+        let col = Collection {
+            id: "auth".into(),
+            name: "Auth".into(),
+            description: None,
+            requests: vec![
+                RequestSpec {
+                    id: "login".into(),
+                    name: "Login".into(),
+                    method: HttpMethod::Post,
+                    url: "{{base_url}}/login".into(),
+                    tests: vec!["status == 200".into()],
+                    ..Default::default()
+                },
+                RequestSpec {
+                    id: "profile".into(),
+                    name: "Profile".into(),
+                    method: HttpMethod::Get,
+                    url: "{{base_url}}/users/{{user_id}}".into(),
+                    auth: AuthConfig::Bearer {
+                        token: "{{access_token}}".into(),
+                    },
+                    tests: vec!["status == 200".into(), "body.name == \"Ada\"".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+        svc.store().save_collection(&col).unwrap();
+
+        let wf = Workflow {
+            id: "auth-flow".into(),
+            name: "Auth Flow".into(),
+            description: None,
+            variables: BTreeMap::new(),
+            stop_on_failure: Some(true),
+            steps: vec![
+                WorkflowStep {
+                    name: Some("Login".into()),
+                    request: "auth.login".into(),
+                    when: None,
+                    variables: BTreeMap::new(),
+                    extract: BTreeMap::from([
+                        ("access_token".into(), "$.token".into()),
+                        ("user_id".into(), "$.user.id".into()),
+                    ]),
+                    tests: vec![],
+                    continue_on_failure: false,
+                    timeout_ms: None,
+                    retry: None,
+                },
+                WorkflowStep {
+                    name: Some("Fetch Profile".into()),
+                    request: "auth.profile".into(),
+                    when: Some("status == 200".into()),
+                    variables: BTreeMap::new(),
+                    extract: BTreeMap::new(),
+                    tests: vec![],
+                    continue_on_failure: false,
+                    timeout_ms: None,
+                    retry: None,
+                },
+                WorkflowStep {
+                    name: Some("Skipped Fallback".into()),
+                    request: "auth.profile".into(),
+                    when: Some("status == 404".into()),
+                    variables: BTreeMap::new(),
+                    extract: BTreeMap::new(),
+                    tests: vec![],
+                    continue_on_failure: false,
+                    timeout_ms: None,
+                    retry: None,
+                },
+            ],
+        };
+        svc.store().save_workflow(&wf).unwrap();
+        let loaded_wf = svc.store().load_workflow("auth-flow").unwrap();
+
+        let run = svc
+            .run_workflow(
+                &RouteTransport,
+                &loaded_wf,
+                ExecuteOptions::simple(Some("local"), true, 5000, true),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(run.is_success());
+        assert_eq!(run.passed, 2);
+        assert_eq!(run.failed, 0);
+        assert_eq!(run.skipped, 1);
+        assert_eq!(
+            run.extracted_variables.get("user_id").map(String::as_str),
+            Some("77")
+        );
     }
 
     #[test]

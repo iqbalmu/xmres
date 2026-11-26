@@ -126,6 +126,109 @@ pub enum AuthConfig {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartField {
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    /// When true, `value` is treated as a local file path to upload.
+    #[serde(default)]
+    pub is_file: bool,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl MultipartField {
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            is_file: false,
+            content_type: None,
+            enabled: true,
+        }
+    }
+
+    pub fn file(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: path.into(),
+            is_file: true,
+            content_type: None,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryBackoff {
+    Fixed,
+    #[default]
+    Exponential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    /// Total attempts including the initial attempt (e.g. 3 = 1 initial + 2 retries).
+    #[serde(default = "default_retry_attempts")]
+    pub attempts: u32,
+    #[serde(default)]
+    pub backoff: RetryBackoff,
+    #[serde(default = "default_retry_delay_ms")]
+    pub base_delay_ms: u64,
+    #[serde(default = "default_retry_statuses")]
+    pub retry_on: Vec<u16>,
+    #[serde(default = "default_true")]
+    pub retry_on_network_error: bool,
+}
+
+fn default_retry_attempts() -> u32 {
+    3
+}
+
+fn default_retry_delay_ms() -> u64 {
+    250
+}
+
+fn default_retry_statuses() -> Vec<u16> {
+    vec![429, 502, 503, 504]
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: default_retry_attempts(),
+            backoff: RetryBackoff::Exponential,
+            base_delay_ms: default_retry_delay_ms(),
+            retry_on: default_retry_statuses(),
+            retry_on_network_error: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HttpOptions {
+    #[serde(default)]
+    pub cookie_jar: bool,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
+    pub max_redirects: Option<usize>,
+    #[serde(default)]
+    pub insecure_tls: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_response_bytes: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RequestBody {
@@ -138,6 +241,7 @@ pub enum RequestBody {
         content_type: Option<String>,
     },
     FormUrlEncoded(Vec<KeyValue>),
+    Multipart(Vec<MultipartField>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +262,10 @@ pub struct RequestSpec {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
+    pub retry: Option<RetryPolicy>,
+    #[serde(default)]
+    pub extract: BTreeMap<String, String>,
+    #[serde(default)]
     pub tests: Vec<String>,
 }
 
@@ -173,6 +281,8 @@ impl Default for RequestSpec {
             auth: AuthConfig::None,
             body: RequestBody::None,
             timeout_ms: None,
+            retry: None,
+            extract: BTreeMap::new(),
             tests: Vec::new(),
         }
     }
@@ -224,6 +334,8 @@ pub struct ProjectConfig {
     pub default_environment: Option<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub http: HttpOptions,
 }
 
 fn default_version() -> String {
@@ -241,6 +353,7 @@ impl Default for ProjectConfig {
             version: default_version(),
             default_environment: Some("local".to_string()),
             timeout_ms: default_timeout_ms(),
+            http: HttpOptions::default(),
         }
     }
 }

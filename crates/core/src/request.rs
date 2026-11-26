@@ -1,4 +1,4 @@
-use crate::model::{ApiKeyLocation, AuthConfig, HttpMethod, RequestBody, RequestSpec};
+use crate::model::{ApiKeyLocation, AuthConfig, HttpMethod, MultipartField, RequestBody, RequestSpec};
 
 /// Canonical normalized HTTP request shared by `curl` export and `http-client`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub enum NormalizedBody {
     None,
     Text(String),
     FormUrlEncoded(Vec<(String, String)>),
+    Multipart(Vec<MultipartField>),
 }
 
 /// Expands a `RequestSpec` into canonical query pairs, headers, auth, and body
@@ -102,6 +103,14 @@ pub fn normalize_request(req: &RequestSpec) -> NormalizedRequest {
                 .map(|i| (i.key.clone(), i.value.clone()))
                 .collect();
             NormalizedBody::FormUrlEncoded(pairs)
+        }
+        RequestBody::Multipart(fields) => {
+            let active = fields
+                .iter()
+                .filter(|f| f.enabled && !f.name.is_empty())
+                .cloned()
+                .collect();
+            NormalizedBody::Multipart(active)
         }
     };
 

@@ -14,58 +14,78 @@ xmres init
 # Launch the interactive TUI (opens Project Picker if current dir has no .xmres/)
 xmres
 
-# Or open a specific project directory directly
+# Or open a specific project directory directly (with optional --no-color)
 xmres open ./examples/jsonplaceholder
+xmres --no-color --project ./examples/jsonplaceholder
 ```
 
 ## CLI Usage
 
 ```bash
-# Import an OpenAPI 3.0 YAML/JSON specification
+# Import an OpenAPI 3.0 or 3.1 YAML/JSON specification (resolves $ref, schemas, auth)
 xmres import openapi ./openapi.yaml --collection api
 
-# Execute a saved request
-xmres request users.list --env local
+# Import a cURL command (inline, @file, or --stdin)
+xmres import curl "curl -X POST https://api.example.com/users -H 'Authorization: Bearer tok' -d '{\"name\":\"Ada\"}'" --collection api
+pbpaste | xmres import curl --stdin --collection api
 
-# Print a reproducible cURL command
+# Execute a saved request with optional runtime --var overrides
+xmres request users.list --env local --var page=2
+
+# Print a reproducible cURL command (secrets masked by default; opt-in --show-secrets)
 xmres request users.list --curl
+xmres request users.list --curl --show-secrets
 
 # Run assertion tests in CI (exits non-zero on failure)
 xmres test --env local --json
 
-# Store a secret (in .xmres/.secrets.local or OS keyring)
-xmres secret set local api_token "secret-value"
-xmres secret set local api_token "secret-value" --keyring
+# Run a chained multi-step workflow (.xmres/workflows/<id>.yaml)
+xmres workflow list
+xmres run auth-flow --env local --var email=ada@example.com --json
+
+# Store a secret safely via hidden prompt or --stdin (in .xmres/.secrets.local or OS keyring)
+xmres secret set local api_token
+printf '%s' "$API_TOKEN" | xmres secret set local api_token --stdin --keyring
 
 # View or search masked execution history
 xmres history --limit 20
 xmres history --search users
 ```
 
+## Dynamic Variables, Chaining & HTTP Controls
+
+- **Dynamic helpers**: `{{$uuid}}`, `{{$timestamp}}`, `{{$timestampMs}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, `{{$randomHex}}` (escape literal braces with `\{{literal}}`).
+- **Response extractors (`extract:`)**: `$.token`, `$.user.id`, `$.items[0].name`, `headers.x-request-id`, `cookie.sid`, `status` — chain automatically in workflows and live TUI tabs.
+- **Assertions**: `status == 200`, `expect status in [200, 201]`, `response.time < 500ms`, `response.ttfb < 100ms`, `body.items[0].id == 42`, `body.items.length > 0`, `body.token exists`.
+- **HTTP transport controls** in `.xmres/project.yaml` under `http:`: `cookie_jar`, `proxy_url`, `follow_redirects`, `max_redirects`, `insecure_tls`, `ca_cert_path`, `connect_timeout_ms`, `max_response_bytes`, plus explicit per-request/step `retry:` policies.
+
 ## TUI Keybindings
 
 | Key | Action |
 |-----|--------|
 | `1` / `2` / `3` | Switch focus (Collections / Request / Response) |
-| `Tab` / `Shift+Tab` | Switch sub-tabs within active pane (Body/Headers/Query/Auth/Tests or Response tabs) |
-| `r` | Send current request |
-| `Esc` | Cancel in-flight request / Exit Insert mode |
-| `m` | Cycle HTTP method |
-| `E` | Switch environment |
+| `Tab` / `Shift+Tab` | Switch sub-tabs within active pane |
+| `r` / `F5` | Send current request (`Esc` cancels in-flight) |
+| `m` / `E` | Cycle HTTP method / Open Environment Manager |
 | `i` / `u` / `b` | Enter Insert mode (current field / URL / Body) |
-| `e` | Open current Body/Tab in `$EDITOR` |
-| `o` | Open / Switch / Init Project |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo in Insert mode (`Ctrl+W` deletes word) |
+| `Ctrl+F` / `e` | Format JSON Body / Open Body or Response in `$EDITOR` |
+| `Left` / `Right` | Cycle Body type (`None`/`JSON`/`Form`/`Multipart`/`Raw`) or Auth type |
+| `/` | Filter Collections (in sidebar) or Search Response (in response pane) |
+| `y` / `c` / `H` | Copy Response/cURL to clipboard / View masked cURL / Execution History |
+| `T` / `z` / `\` | Cycle Theme (`Dark`/`Light`/`ANSI`/`NoColor`) / Zoom pane / Toggle sidebar |
+| `o` / `[` `]` / `Alt+1..9` | Open Project / Switch open Project tabs (`Ctrl+W` in Normal closes tab) |
 | `s` / `Ctrl+S` | Save current request |
-| `n` / `R` / `d` | New request modal / Rename / Delete selected request |
-| `Ctrl+P` / `?` | Open Command Palette / Show Keybindings Help |
-| `q` | Quit |
+| `n` / `R` / `d` | New request / Rename / Delete selected request |
+| `Ctrl+P` / `?` / `q` | Command Palette / Scrollable Help / Quit (with unsaved changes guard) |
 
 ## Workspace Structure
 
-- `xmres` (`src/main.rs`) — Binary entrypoint (TUI when no args, CLI when subcommands given)
-- `crates/core` — Domain models, variable interpolation (`{{var}}`), cURL export, assertion engine, OpenAPI 3.0 import
-- `crates/http-client` — Async `reqwest` + `rustls` transport with timeout & cancellation
-- `crates/storage` — `.xmres/` YAML persistence + SQLite execution history
-- `crates/secrets` — `env` → OS `keyring` → `.xmres/.secrets.local` secret resolution & masking
+- `xmres` (`src/main.rs`) — Binary entrypoint (TUI when no subcommand, CLI when subcommands given)
+- `crates/core` — Domain models, variables & dynamic helpers, assertions, extractors, workflows, cURL export/import, OpenAPI 3.0/3.1 import
+- `crates/http-client` — Async `reqwest` + `rustls` transport with streaming cancel, multipart uploads, cookie jar, proxy/TLS/redirects, TTFB & explicit retries
+- `crates/storage` — Atomic `.xmres/` YAML persistence + SQLite WAL execution history + sanitized session state
+- `crates/secrets` — `env` → OS `keyring` → atomic `0600` `.secrets.local` resolution & multi-variant masking
+- `crates/app` — Shared `WorkspaceService` & `Workflow` runner used by both CLI and TUI
 - `crates/cli` — `clap` CLI automation interface
-- `crates/tui` — `ratatui` + `crossterm` interactive terminal UI
+- `crates/tui` — Modular `ratatui` + `crossterm` interactive terminal UI

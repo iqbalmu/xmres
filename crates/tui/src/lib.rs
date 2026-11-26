@@ -254,16 +254,23 @@ fn handle_async_event(ev: AsyncEvent, state: &mut AppState) {
             project_root,
             result,
             secrets,
+            extracted,
         } => {
             let active_root = state.tab().root.clone();
             if project_root == active_root {
+                let extracted_suffix = if extracted.is_empty() {
+                    String::new()
+                } else {
+                    let keys: Vec<&str> = extracted.keys().map(String::as_str).collect();
+                    format!(" • Extracted: {}", keys.join(", "))
+                };
                 let status_msg = if let Some(err) = &result.error {
                     (format!("Error: {err}"), true)
                 } else if let Some(resp) = &result.response {
                     let trunc = if resp.truncated { " [truncated]" } else { "" };
                     (
                         format!(
-                            "{} {} in {}ms ({}){trunc}",
+                            "{} {} in {}ms ({}){trunc}{extracted_suffix}",
                             resp.status,
                             resp.status_text,
                             resp.duration_ms,
@@ -280,6 +287,7 @@ fn handle_async_event(ev: AsyncEvent, state: &mut AppState) {
                 tab.loading_started = None;
                 tab.cancel_token = None;
                 tab.response_scroll = 0;
+                tab.chained_vars.extend(extracted);
                 tab.last_result = Some(result);
                 tab.last_secrets = secrets;
                 tab.invalidate_response_cache();
@@ -294,6 +302,7 @@ fn handle_async_event(ev: AsyncEvent, state: &mut AppState) {
                 tab.loading_started = None;
                 tab.cancel_token = None;
                 tab.response_scroll = 0;
+                tab.chained_vars.extend(extracted);
                 tab.last_result = Some(result);
                 tab.last_secrets = secrets;
                 tab.invalidate_response_cache();

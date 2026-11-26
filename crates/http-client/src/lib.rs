@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -7,25 +8,59 @@ use reqwest::{Method, Version};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xmres_core::request::{NormalizedBody, normalize_request};
-use xmres_core::{ExecutionResult, HttpMethod, RequestSpec, ResponseData};
+use xmres_core::{
+    ExecutionResult, HttpMethod, HttpOptions, MultipartField, RequestSpec, ResponseData,
+    RetryBackoff, RetryPolicy,
+};
 
 /// Default response body buffer cap (10 MB) to prevent unbounded memory growth.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct HttpClientConfig {
     pub max_response_bytes: usize,
+    pub cookie_jar: bool,
+    pub proxy_url: Option<String>,
+    pub follow_redirects: bool,
+    pub max_redirects: usize,
+    pub insecure_tls: bool,
+    pub ca_cert_path: Option<String>,
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            cookie_jar: false,
+            proxy_url: None,
+            follow_redirects: true,
+            max_redirects: 10,
+            insecure_tls: false,
+            ca_cert_path: None,
+            connect_timeout_ms: None,
         }
     }
 }
 
-/// Transport boundary for executing HTTP requests (enables mocking and Phase 2 middleware).
+impl HttpClientConfig {
+    pub fn from_options(opts: &HttpOptions) -> Self {
+        Self {
+            max_response_bytes: opts
+                .max_response_bytes
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            cookie_jar: opts.cookie_jar,
+            proxy_url: opts.proxy_url.clone(),
+            follow_redirects: opts.follow_redirects.unwrap_or(true),
+            max_redirects: opts.max_redirects.unwrap_or(10),
+            insecure_tls: opts.insecure_tls,
+            ca_cert_path: opts.ca_cert_path.clone(),
+            connect_timeout_ms: opts.connect_timeout_ms,
+        }
+    }
+}
+
+/// Transport boundary for executing HTTP requests (enables mocking and middleware).
 pub trait HttpTransport: Send + Sync {
     fn execute<'a>(
         &'a self,
@@ -48,8 +83,45 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
-    pub fn try_new(config: HttpClientConfig) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder().use_rustls_tls().build()?;
+    pub fn try_new(config: HttpClientConfig) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder().use_rustls_tls();
+
+        if config.cookie_jar {
+            builder = builder.cookie_store(true);
+        }
+        if let Some(proxy_url) = &config.proxy_url
+            && !proxy_url.trim().is_empty()
+        {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|e| format!("invalid proxy `{proxy_url}`: {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        let redirect_policy = if !config.follow_redirects {
+            reqwest::redirect::Policy::none()
+        } else {
+            reqwest::redirect::Policy::limited(config.max_redirects)
+        };
+        builder = builder.redirect(redirect_policy);
+
+        if config.insecure_tls {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(ca_path) = &config.ca_cert_path
+            && !ca_path.trim().is_empty()
+        {
+            let pem = std::fs::read(ca_path)
+                .map_err(|e| format!("failed reading CA cert `{ca_path}`: {e}"))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| format!("invalid PEM CA cert `{ca_path}`: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        if let Some(ct_ms) = config.connect_timeout_ms {
+            builder = builder.connect_timeout(Duration::from_millis(ct_ms.max(1)));
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("reqwest client initialization failed: {e}"))?;
         Ok(Self { client, config })
     }
 
@@ -61,7 +133,57 @@ impl HttpClient {
         Self::try_new(config).expect("reqwest client initialization")
     }
 
+    pub fn from_options(opts: &HttpOptions) -> Result<Self, String> {
+        Self::try_new(HttpClientConfig::from_options(opts))
+    }
+
     pub async fn execute(
+        &self,
+        req: &RequestSpec,
+        default_timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> ExecutionResult {
+        let Some(policy) = &req.retry else {
+            return self.execute_once(req, default_timeout_ms, cancel).await;
+        };
+
+        let max_attempts = policy.attempts.max(1);
+        let mut last_result = None;
+
+        for attempt in 1..=max_attempts {
+            let res = self
+                .execute_once(req, default_timeout_ms, cancel.clone())
+                .await;
+
+            let should_retry = attempt < max_attempts
+                && !cancel.is_cancelled()
+                && should_retry_result(&res, policy);
+
+            if !should_retry {
+                return res;
+            }
+            last_result = Some(res);
+
+            let delay_ms = compute_backoff_ms(policy, attempt);
+            let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return cancelled_result(
+                        Uuid::new_v4(),
+                        Utc::now(),
+                        req,
+                        req.url.clone(),
+                        Instant::now(),
+                    );
+                }
+                _ = sleep => {}
+            }
+        }
+
+        last_result.expect("at least one attempt executed")
+    }
+
+    async fn execute_once(
         &self,
         req: &RequestSpec,
         default_timeout_ms: u64,
@@ -98,6 +220,30 @@ impl HttpClient {
             NormalizedBody::FormUrlEncoded(pairs) => {
                 builder = builder.form(&pairs);
             }
+            NormalizedBody::Multipart(fields) => match encode_multipart(&fields).await {
+                Ok((boundary, bytes)) => {
+                    builder = builder
+                        .header(
+                            "Content-Type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(bytes);
+                }
+                Err(e) => {
+                    return ExecutionResult {
+                        id,
+                        timestamp,
+                        request_id: Some(req.id.clone()),
+                        request_name: req.name.clone(),
+                        method: req.method,
+                        resolved_url: req.url.clone(),
+                        response: None,
+                        error: Some(format!("multipart error: {e}")),
+                        assertions: Vec::new(),
+                        duration_ms: 0,
+                    };
+                }
+            },
         }
 
         let built = match builder.build() {
@@ -250,6 +396,107 @@ impl HttpTransport for HttpClient {
     }
 }
 
+fn should_retry_result(res: &ExecutionResult, policy: &RetryPolicy) -> bool {
+    if let Some(resp) = &res.response {
+        return policy.retry_on.contains(&resp.status);
+    }
+    if res.error.as_deref() == Some("request cancelled") {
+        return false;
+    }
+    policy.retry_on_network_error
+}
+
+fn compute_backoff_ms(policy: &RetryPolicy, attempt: u32) -> u64 {
+    let base = policy.base_delay_ms.max(10);
+    match policy.backoff {
+        RetryBackoff::Fixed => base,
+        RetryBackoff::Exponential => {
+            let shift = attempt.saturating_sub(1).min(10);
+            base.saturating_mul(1u64 << shift).min(30_000)
+        }
+    }
+}
+
+/// Encodes `MultipartField` entries into an RFC 7578 `multipart/form-data` payload.
+async fn encode_multipart(fields: &[MultipartField]) -> Result<(String, Vec<u8>), String> {
+    let boundary = format!("----xmresBoundary{}", Uuid::new_v4().simple());
+    let mut body = Vec::new();
+
+    for field in fields {
+        if !field.enabled || field.name.is_empty() {
+            continue;
+        }
+        let safe_name = field.name.replace(['"', '\r', '\n'], "_");
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+
+        if field.is_file {
+            let path = Path::new(&field.value);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|e| format!("failed reading upload file `{}`: {e}", field.value))?;
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .replace(['"', '\r', '\n'], "_");
+            let ct = field
+                .content_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| guess_mime_from_ext(path));
+
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{safe_name}\"; filename=\"{filename}\"\r\nContent-Type: {ct}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(b"\r\n");
+        } else {
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{safe_name}\"\r\n").as_bytes(),
+            );
+            if let Some(ct) = field
+                .content_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                body.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(field.value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+    }
+
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((boundary, body))
+}
+
+fn guess_mime_from_ext(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("json") => "application/json",
+        Some("txt" | "log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
 fn cancelled_result(
     id: Uuid,
     timestamp: chrono::DateTime<Utc>,
@@ -298,9 +545,11 @@ fn format_version(v: Version) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-    use xmres_core::{AuthConfig, KeyValue};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, header_exists, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+    use xmres_core::{AuthConfig, KeyValue, RequestBody};
 
     #[tokio::test]
     async fn executes_get_and_post_against_mock_server() {
@@ -334,6 +583,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uploads_multipart_fields_and_files() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/upload"))
+            .and(header_exists("content-type"))
+            .respond_with(|req: &Request| {
+                let ct = req
+                    .headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let body = String::from_utf8_lossy(&req.body);
+                if ct.starts_with("multipart/form-data; boundary=")
+                    && body.contains("name=\"note\"")
+                    && body.contains("hello upload")
+                    && body.contains("filename=\"sample.txt\"")
+                    && body.contains("file-contents-123")
+                {
+                    ResponseTemplate::new(201).set_body_string("uploaded")
+                } else {
+                    ResponseTemplate::new(400).set_body_string(format!("bad body: {body}"))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tmp_dir = std::env::temp_dir().join(format!("xmres-mp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let file_path = tmp_dir.join("sample.txt");
+        std::fs::write(&file_path, b"file-contents-123").unwrap();
+
+        let client = HttpClient::new();
+        let req = RequestSpec {
+            method: HttpMethod::Post,
+            url: format!("{}/upload", server.uri()),
+            body: RequestBody::Multipart(vec![
+                MultipartField::text("note", "hello upload"),
+                MultipartField::file("attachment", file_path.display().to_string()),
+            ]),
+            ..Default::default()
+        };
+
+        let res = client.execute(&req, 5000, CancellationToken::new()).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(res.error.is_none(), "{:?}", res.error);
+        assert_eq!(res.response.unwrap().status, 201);
+    }
+
+    #[tokio::test]
+    async fn persists_cookies_when_cookie_jar_enabled() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/login"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("set-cookie", "sid=abc999; Path=/"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .and(header("cookie", "sid=abc999"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("authed"))
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::with_config(HttpClientConfig {
+            cookie_jar: true,
+            ..Default::default()
+        });
+
+        let login = RequestSpec {
+            url: format!("{}/login", server.uri()),
+            ..Default::default()
+        };
+        let me = RequestSpec {
+            url: format!("{}/me", server.uri()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            client
+                .execute(&login, 5000, CancellationToken::new())
+                .await
+                .response
+                .unwrap()
+                .status,
+            200
+        );
+        let me_res = client.execute(&me, 5000, CancellationToken::new()).await;
+        assert_eq!(me_res.response.unwrap().status, 200);
+    }
+
+    struct FlakyResponder(Arc<AtomicUsize>);
+    impl Respond for FlakyResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_string("recovered")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_explicitly_configured_status_codes() {
+        let server = MockServer::start().await;
+        let counter = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(FlakyResponder(counter.clone()))
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new();
+        let req = RequestSpec {
+            url: format!("{}/flaky", server.uri()),
+            retry: Some(RetryPolicy {
+                attempts: 3,
+                backoff: RetryBackoff::Fixed,
+                base_delay_ms: 10,
+                retry_on: vec![503],
+                retry_on_network_error: true,
+            }),
+            ..Default::default()
+        };
+
+        let res = client.execute(&req, 5000, CancellationToken::new()).await;
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+        assert_eq!(res.response.unwrap().status, 200);
+    }
+
+    #[tokio::test]
     async fn truncates_response_exceeding_max_bytes() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -344,6 +727,7 @@ mod tests {
 
         let client = HttpClient::with_config(HttpClientConfig {
             max_response_bytes: 128,
+            ..Default::default()
         });
         let req = RequestSpec {
             method: HttpMethod::Get,

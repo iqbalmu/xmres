@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -15,6 +16,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xmres_app::WorkspaceService;
+use xmres_core::extract::extract_all;
 use xmres_core::{
     Collection, Environment, ExecutionResult, ProjectConfig, testing::evaluate_assertions,
 };
@@ -37,6 +39,7 @@ pub enum AsyncEvent {
         project_root: PathBuf,
         result: ExecutionResult,
         secrets: Vec<String>,
+        extracted: BTreeMap<String, String>,
     },
 }
 
@@ -466,7 +469,7 @@ pub fn execute_action(
                 .active_environment()
                 .map(|e| e.name.clone());
 
-            let resolved_env = match runtime
+            let mut resolved_env = match runtime
                 .service
                 .build_variable_context(env_name.as_deref(), false)
             {
@@ -476,6 +479,9 @@ pub fn execute_action(
                     return Ok(());
                 }
             };
+
+            // Merge live chained variables extracted from earlier responses in this workspace tab.
+            resolved_env.ctx.extend(state.tab().chained_vars.clone());
 
             let resolved = match resolved_env.ctx.resolve_request(&state.tab().current_request) {
                 Ok(r) => r,
@@ -504,6 +510,7 @@ pub fn execute_action(
                 .collect();
             let masked_url = mask_secrets(&resolved.url, &secret_refs);
 
+            let project_loaded = state.project_loaded();
             let tab = state.tab_mut();
             tab.cancel_in_flight();
             let cancel = CancellationToken::new();
@@ -514,16 +521,26 @@ pub fn execute_action(
             let timeout_ms = tab.project.timeout_ms;
             let project_root = tab.root.clone();
             let resolved_tests = resolved.tests.clone();
+            let extract_rules = tab.current_request.extract.clone();
+            let tab_client = if project_loaded {
+                tab.http_client.clone()
+            } else {
+                client.clone()
+            };
             let secrets = resolved_env.secret_values;
 
             state.set_status(format!("Sending {} {}...", resolved.method, masked_url));
 
-            let client = client.clone();
             let tx = tx.clone();
 
             tokio::spawn(async move {
-                let mut result = client.execute(&resolved, timeout_ms, cancel).await;
+                let mut result = tab_client.execute(&resolved, timeout_ms, cancel).await;
                 result.assertions = evaluate_assertions(&resolved_tests, result.response.as_ref());
+                let extracted = result
+                    .response
+                    .as_ref()
+                    .map(|resp| extract_all(&extract_rules, resp))
+                    .unwrap_or_default();
 
                 // Record history off the UI thread.
                 if !project_root.as_os_str().is_empty() {
@@ -543,6 +560,7 @@ pub fn execute_action(
                     project_root,
                     result,
                     secrets,
+                    extracted,
                 });
             });
         }
