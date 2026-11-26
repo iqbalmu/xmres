@@ -42,6 +42,7 @@ use crate::text_edit::TextBuffer;
 
 enum AsyncEvent {
     RequestFinished {
+        project_root: PathBuf,
         result: ExecutionResult,
         secrets: Vec<String>,
     },
@@ -85,6 +86,13 @@ impl RuntimeCtx {
             Ok((ctx, None))
         }
     }
+
+    fn sync_to_root(&mut self, root: &Path) {
+        let store = ProjectStore::new(root);
+        self.secret_store = CompositeSecretStore::new(store.xmres_dir());
+        self.history_store = HistoryStore::open(&store.history_db_path()).ok();
+        self.store = store;
+    }
 }
 
 pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
@@ -95,7 +103,11 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
 
     let (mut runtime, loaded) = RuntimeCtx::open_dir(&target_dir)?;
     let mut state = match loaded {
-        Some((proj, envs, cols)) => AppState::new(proj, envs, cols, true),
+        Some((proj, envs, cols)) => {
+            let mut st = AppState::new(ProjectConfig::default(), vec![], vec![], false);
+            st.open_or_switch_project(target_dir.clone(), proj, envs, cols);
+            st
+        }
         None => {
             let mut st = AppState::new(ProjectConfig::default(), vec![], vec![], false);
             let recent = runtime.recent_store.list();
@@ -156,25 +168,38 @@ async fn run_event_loop(
 
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                AsyncEvent::RequestFinished { result, secrets } => {
-                    if let Some(h) = &runtime.history_store {
-                        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                AsyncEvent::RequestFinished {
+                    project_root,
+                    result,
+                    secrets,
+                } => {
+                    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                    let hstore =
+                        HistoryStore::open(&ProjectStore::new(&project_root).history_db_path());
+                    if let Ok(h) = hstore {
                         let _ = h.record(&result, &secret_refs);
                     }
-                    state.is_loading = false;
                     active_cancel = None;
-                    state.response_scroll = 0;
-                    state.status_message = if let Some(err) = &result.error {
-                        format!("Error: {err}")
-                    } else if let Some(resp) = &result.response {
-                        format!(
-                            "{} {} in {}ms",
-                            resp.status, resp.status_text, resp.duration_ms
-                        )
-                    } else {
-                        "Done".to_string()
-                    };
-                    state.last_result = Some(result);
+                    if project_root == state.project_root {
+                        state.is_loading = false;
+                        state.response_scroll = 0;
+                        state.status_message = if let Some(err) = &result.error {
+                            format!("Error: {err}")
+                        } else if let Some(resp) = &result.response {
+                            format!(
+                                "{} {} in {}ms",
+                                resp.status, resp.status_text, resp.duration_ms
+                            )
+                        } else {
+                            "Done".to_string()
+                        };
+                        state.last_result = Some(result);
+                    } else if let Some(tab) = state.tabs.iter_mut().find(|t| t.root == project_root)
+                    {
+                        tab.is_loading = false;
+                        tab.response_scroll = 0;
+                        tab.last_result = Some(result);
+                    }
                 }
             }
         }
@@ -260,7 +285,26 @@ fn handle_mouse(
                 state.mode = InputMode::Normal;
             }
 
-            if rect_contains(state.layout.env_btn, col, row) {
+            if let Some((tab_idx, _)) = state
+                .layout
+                .project_tab_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .copied()
+            {
+                state.switch_project_tab(tab_idx);
+                runtime.sync_to_root(&state.project_root);
+            } else if rect_contains(state.layout.new_tab_btn, col, row) {
+                execute_action(
+                    PaletteAction::OpenProject,
+                    terminal,
+                    state,
+                    client,
+                    runtime,
+                    tx,
+                    active_cancel,
+                )?;
+            } else if rect_contains(state.layout.env_btn, col, row) {
                 state.cycle_environment();
             } else if rect_contains(state.layout.open_btn, col, row) {
                 execute_action(
@@ -361,6 +405,50 @@ fn handle_key(
 ) -> Result<()> {
     if !matches!(state.modal, ModalState::None) {
         return handle_modal_key(key, state, runtime);
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Tab {
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            state.prev_project_tab();
+        } else {
+            state.next_project_tab();
+        }
+        runtime.sync_to_root(&state.project_root);
+        return Ok(());
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::BackTab {
+        state.prev_project_tab();
+        runtime.sync_to_root(&state.project_root);
+        return Ok(());
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+        if state.close_active_project_tab() {
+            runtime.sync_to_root(&state.project_root);
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| state.project_root.clone());
+            let recent = runtime.recent_store.list();
+            let view = if recent.is_empty() {
+                PickerView::Browse
+            } else {
+                PickerView::Recent
+            };
+            state.modal = ModalState::ProjectPicker {
+                cwd: cwd.clone(),
+                browse_dir: cwd.clone(),
+                dir_entries: load_dir_entries(&cwd),
+                dir_selected: 0,
+                path_input: TextBuffer::from_text(cwd.display().to_string()),
+                recent,
+                recent_selected: 0,
+                view,
+                editing: false,
+                error: None,
+                allow_dismiss: false,
+            };
+        }
+        return Ok(());
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
@@ -697,8 +785,14 @@ fn handle_normal_key(
             state.focus = FocusPane::Request;
             enter_edit_on_active_field(state);
         }
-        KeyCode::Char('[') => state.response_tab = state.response_tab.prev(),
-        KeyCode::Char(']') => state.response_tab = state.response_tab.next(),
+        KeyCode::Char('[') => {
+            state.prev_project_tab();
+            runtime.sync_to_root(&state.project_root);
+        }
+        KeyCode::Char(']') => {
+            state.next_project_tab();
+            runtime.sync_to_root(&state.project_root);
+        }
         KeyCode::Char('a') if state.focus == FocusPane::Request => match state.request_tab {
             RequestTab::Headers | RequestTab::Query => {
                 if let Some(list) = state.active_kv_list_mut() {
@@ -1047,7 +1141,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                                 runtime.store.list_environments()?,
                                 runtime.store.list_collections()?,
                             );
-                            state.reload_project(proj, envs, cols);
+                            state.open_or_switch_project(
+                                runtime.store.root().to_path_buf(),
+                                proj,
+                                envs,
+                                cols,
+                            );
                             state.modal = ModalState::None;
                         }
                     }
@@ -1071,7 +1170,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 let (new_rt, loaded) = RuntimeCtx::open_dir(&target)?;
                 *runtime = new_rt;
                 if let Some((proj, envs, cols)) = loaded {
-                    state.reload_project(proj, envs, cols);
+                    state.open_or_switch_project(
+                        runtime.store.root().to_path_buf(),
+                        proj,
+                        envs,
+                        cols,
+                    );
                 }
                 state.modal = ModalState::None;
                 return Ok(());
@@ -1132,7 +1236,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                                 runtime.store.list_environments()?,
                                 runtime.store.list_collections()?,
                             );
-                            state.reload_project(proj, envs, cols);
+                            state.open_or_switch_project(
+                                runtime.store.root().to_path_buf(),
+                                proj,
+                                envs,
+                                cols,
+                            );
                             state.modal = ModalState::None;
                         }
                     }
@@ -1157,7 +1266,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                                 runtime.store.list_environments()?,
                                 runtime.store.list_collections()?,
                             );
-                            state.reload_project(proj, envs, cols);
+                            state.open_or_switch_project(
+                                runtime.store.root().to_path_buf(),
+                                proj,
+                                envs,
+                                cols,
+                            );
                             state.modal = ModalState::None;
                         }
                     }
@@ -1192,7 +1306,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                                         runtime.store.list_environments()?,
                                         runtime.store.list_collections()?,
                                     );
-                                    state.reload_project(proj, envs, cols);
+                                    state.open_or_switch_project(
+                                        runtime.store.root().to_path_buf(),
+                                        proj,
+                                        envs,
+                                        cols,
+                                    );
                                     state.modal = ModalState::None;
                                 }
                             } else {
@@ -1405,12 +1524,14 @@ fn execute_action(
             let client = client.clone();
             let timeout_ms = state.project.timeout_ms;
             let tests = state.current_request.tests.clone();
+            let project_root = state.project_root.clone();
             let tx = tx.clone();
 
             tokio::spawn(async move {
                 let mut result = client.execute(&resolved, timeout_ms, cancel).await;
                 result.assertions = evaluate_assertions(&tests, result.response.as_ref());
                 let _ = tx.send(AsyncEvent::RequestFinished {
+                    project_root,
                     result,
                     secrets: resolved_secrets,
                 });

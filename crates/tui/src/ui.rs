@@ -15,6 +15,7 @@ use crate::state::{
 use crate::text_edit::TextBuffer;
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
+    state.layout.project_tab_rects.clear();
     state.layout.req_tab_rects.clear();
     state.layout.resp_tab_rects.clear();
 
@@ -60,11 +61,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let proj_label = if state.project_loaded {
-        state.project.name.as_str()
-    } else {
-        "No Project"
-    };
     let env_name = state
         .active_environment()
         .map(|e| e.name.as_str())
@@ -88,31 +84,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
     state.layout.open_btn = cols[2];
     state.layout.help_btn = cols[3];
 
-    let mode_badge = if state.mode == InputMode::Insert {
-        Span::styled(
-            " INSERT ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::raw("")
-    };
-
-    let loading_badge = if state.is_loading {
-        Span::styled(
-            " SENDING... ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::raw("")
-    };
-
-    let left = Line::from(vec![
+    let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
             " xmres ",
             Style::default()
@@ -120,18 +92,90 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("  {proj_label}  "),
+        Span::raw(" "),
+    ];
+    let mut cur_x = cols[0].x.saturating_add(8);
+
+    if state.tabs.is_empty() {
+        let label = if state.project_loaded {
+            format!(" {} ", state.project.name)
+        } else {
+            " No Project ".to_string()
+        };
+        cur_x = cur_x.saturating_add(label.len() as u16);
+        spans.push(Span::styled(
+            label,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
-        ),
-        mode_badge,
-        Span::raw(" "),
-        loading_badge,
-    ]);
+        ));
+    } else {
+        for (idx, tab) in state.tabs.iter().enumerate() {
+            let is_active = idx == state.active_tab_idx;
+            let label = format!(" {} ", tab.project.name);
+            let w = label.len() as u16;
+            state.layout.project_tab_rects.push((
+                idx,
+                Rect {
+                    x: cur_x,
+                    y: cols[0].y,
+                    width: w,
+                    height: 1,
+                },
+            ));
+            cur_x = cur_x.saturating_add(w + 1);
+            let style = if is_active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray).bg(Color::Rgb(36, 38, 48))
+            };
+            spans.push(Span::styled(label, style));
+            spans.push(Span::raw(" "));
+        }
+    }
+
+    let plus_label = " + ";
+    state.layout.new_tab_btn = Rect {
+        x: cur_x,
+        y: cols[0].y,
+        width: plus_label.len() as u16,
+        height: 1,
+    };
+    spans.push(Span::styled(
+        plus_label,
+        Style::default()
+            .fg(Color::Cyan)
+            .bg(Color::Rgb(36, 38, 48))
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::raw(" "));
+
+    if state.mode == InputMode::Insert {
+        spans.push(Span::styled(
+            " INSERT ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
+    if state.is_loading {
+        spans.push(Span::styled(
+            " SENDING... ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     frame.render_widget(
-        Paragraph::new(left).style(Style::default().bg(Color::Rgb(24, 24, 32))),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(24, 24, 32))),
         cols[0],
     );
 
@@ -1200,7 +1244,9 @@ fn draw_help_modal(frame: &mut Frame) {
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  o                Open / Switch / Init Project"),
+        Line::from("  o                Open / Add Project tab"),
+        Line::from("  [ / ] / Ctrl+Tab Switch between open Project tabs"),
+        Line::from("  Ctrl+W           Close active Project tab"),
         Line::from("  n / s / Ctrl+S   New Request / Save Request"),
         Line::from("  R / d            Rename / Delete selected Request in Collections"),
         Line::from("  Ctrl+P / ? / q   Command Palette / Help / Quit"),

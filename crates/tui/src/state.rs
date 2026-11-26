@@ -243,6 +243,8 @@ pub struct KvTableState {
 
 #[derive(Debug, Clone, Default)]
 pub struct LayoutMap {
+    pub project_tab_rects: Vec<(usize, Rect)>,
+    pub new_tab_btn: Rect,
     pub env_btn: Rect,
     pub open_btn: Rect,
     pub help_btn: Rect,
@@ -454,8 +456,35 @@ pub enum ModalState {
     Help,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectTabSnapshot {
+    pub root: PathBuf,
+    pub project: ProjectConfig,
+    pub environments: Vec<Environment>,
+    pub active_env_idx: usize,
+    pub collections: Vec<Collection>,
+    pub selected_entry_idx: usize,
+    pub current_collection_idx: Option<usize>,
+    pub current_request: RequestSpec,
+    pub url_buf: TextBuffer,
+    pub request_tab: RequestTab,
+    pub response_tab: ResponseTab,
+    pub active_field: RequestField,
+    pub body_buf: TextBuffer,
+    pub kv_state: KvTableState,
+    pub auth_form: AuthFormState,
+    pub tests_selected: usize,
+    pub tests_edit_buf: TextBuffer,
+    pub last_result: Option<ExecutionResult>,
+    pub response_scroll: u16,
+    pub is_loading: bool,
+}
+
 #[derive(Debug)]
 pub struct AppState {
+    pub tabs: Vec<ProjectTabSnapshot>,
+    pub active_tab_idx: usize,
+    pub project_root: PathBuf,
     pub project: ProjectConfig,
     pub project_loaded: bool,
     pub environments: Vec<Environment>,
@@ -514,6 +543,9 @@ impl AppState {
             });
 
         let mut state = Self {
+            tabs: Vec::new(),
+            active_tab_idx: 0,
+            project_root: PathBuf::new(),
             project,
             project_loaded,
             environments,
@@ -548,15 +580,159 @@ impl AppState {
         state
     }
 
+    pub fn save_active_tab_snapshot(&mut self) {
+        if !self.project_loaded {
+            return;
+        }
+        let snap = ProjectTabSnapshot {
+            root: self.project_root.clone(),
+            project: self.project.clone(),
+            environments: self.environments.clone(),
+            active_env_idx: self.active_env_idx,
+            collections: self.collections.clone(),
+            selected_entry_idx: self.selected_entry_idx,
+            current_collection_idx: self.current_collection_idx,
+            current_request: self.current_request.clone(),
+            url_buf: self.url_buf.clone(),
+            request_tab: self.request_tab,
+            response_tab: self.response_tab,
+            active_field: self.active_field,
+            body_buf: self.body_buf.clone(),
+            kv_state: self.kv_state.clone(),
+            auth_form: self.auth_form.clone(),
+            tests_selected: self.tests_selected,
+            tests_edit_buf: self.tests_edit_buf.clone(),
+            last_result: self.last_result.clone(),
+            response_scroll: self.response_scroll,
+            is_loading: self.is_loading,
+        };
+        if let Some(slot) = self.tabs.get_mut(self.active_tab_idx) {
+            *slot = snap;
+        } else {
+            self.tabs.push(snap);
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+    }
+
+    pub fn restore_tab(&mut self, idx: usize) {
+        let Some(snap) = self.tabs.get(idx).cloned() else {
+            return;
+        };
+        self.active_tab_idx = idx;
+        self.project_root = snap.root;
+        self.project = snap.project;
+        self.project_loaded = true;
+        self.environments = snap.environments;
+        self.active_env_idx = snap.active_env_idx;
+        self.collections = snap.collections;
+        self.selected_entry_idx = snap.selected_entry_idx;
+        self.current_collection_idx = snap.current_collection_idx;
+        self.current_request = snap.current_request;
+        self.url_buf = snap.url_buf;
+        self.request_tab = snap.request_tab;
+        self.response_tab = snap.response_tab;
+        self.active_field = snap.active_field;
+        self.body_buf = snap.body_buf;
+        self.kv_state = snap.kv_state;
+        self.auth_form = snap.auth_form;
+        self.tests_selected = snap.tests_selected;
+        self.tests_edit_buf = snap.tests_edit_buf;
+        self.last_result = snap.last_result;
+        self.response_scroll = snap.response_scroll;
+        self.is_loading = snap.is_loading;
+        self.mode = InputMode::Normal;
+        self.status_message = format!("Tab: {}", self.project.name);
+    }
+
+    pub fn open_or_switch_project(
+        &mut self,
+        root: PathBuf,
+        project: ProjectConfig,
+        environments: Vec<Environment>,
+        collections: Vec<Collection>,
+    ) {
+        let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+        if self.project_loaded {
+            self.save_active_tab_snapshot();
+        }
+        if let Some(existing_idx) = self.tabs.iter().position(|t| t.root == canonical) {
+            self.restore_tab(existing_idx);
+            return;
+        }
+
+        let fresh = Self::new(project, environments, collections, true);
+        let snap = ProjectTabSnapshot {
+            root: canonical,
+            project: fresh.project,
+            environments: fresh.environments,
+            active_env_idx: fresh.active_env_idx,
+            collections: fresh.collections,
+            selected_entry_idx: fresh.selected_entry_idx,
+            current_collection_idx: fresh.current_collection_idx,
+            current_request: fresh.current_request,
+            url_buf: fresh.url_buf,
+            request_tab: fresh.request_tab,
+            response_tab: fresh.response_tab,
+            active_field: fresh.active_field,
+            body_buf: fresh.body_buf,
+            kv_state: fresh.kv_state,
+            auth_form: fresh.auth_form,
+            tests_selected: fresh.tests_selected,
+            tests_edit_buf: fresh.tests_edit_buf,
+            last_result: None,
+            response_scroll: 0,
+            is_loading: false,
+        };
+        self.tabs.push(snap);
+        let new_idx = self.tabs.len() - 1;
+        self.restore_tab(new_idx);
+        self.status_message = format!("Opened `{}`", self.project.name);
+    }
+
+    pub fn switch_project_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() && idx != self.active_tab_idx {
+            self.save_active_tab_snapshot();
+            self.restore_tab(idx);
+        }
+    }
+
+    pub fn next_project_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            let next = (self.active_tab_idx + 1) % self.tabs.len();
+            self.switch_project_tab(next);
+        }
+    }
+
+    pub fn prev_project_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            let prev = (self.active_tab_idx + self.tabs.len() - 1) % self.tabs.len();
+            self.switch_project_tab(prev);
+        }
+    }
+
+    pub fn close_active_project_tab(&mut self) -> bool {
+        if self.tabs.is_empty() {
+            self.project_loaded = false;
+            return false;
+        }
+        self.tabs.remove(self.active_tab_idx);
+        if self.tabs.is_empty() {
+            self.project_loaded = false;
+            return false;
+        }
+        let next_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+        self.restore_tab(next_idx);
+        true
+    }
+
     pub fn reload_project(
         &mut self,
         project: ProjectConfig,
         environments: Vec<Environment>,
         collections: Vec<Collection>,
     ) {
-        let name = project.name.clone();
-        *self = Self::new(project, environments, collections, true);
-        self.status_message = format!("Opened `{name}`");
+        let root = self.project_root.clone();
+        self.open_or_switch_project(root, project, environments, collections);
     }
 
     pub fn active_environment(&self) -> Option<&Environment> {
