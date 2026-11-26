@@ -105,6 +105,42 @@ pub enum RequestField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+    None,
+    Json,
+    Raw,
+    Form,
+}
+
+impl BodyKind {
+    pub const ALL: [BodyKind; 4] = [
+        BodyKind::None,
+        BodyKind::Json,
+        BodyKind::Raw,
+        BodyKind::Form,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            BodyKind::None => "None",
+            BodyKind::Json => "JSON",
+            BodyKind::Raw => "Raw",
+            BodyKind::Form => "Form",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
     None,
     Bearer,
@@ -358,7 +394,10 @@ pub struct AppState {
     pub request_tab: RequestTab,
     pub response_tab: ResponseTab,
     pub active_field: RequestField,
+    pub body_kind: BodyKind,
     pub body_buf: TextBuffer,
+    pub body_scroll: u16,
+    pub pending_vim_key: Option<char>,
     pub kv_state: KvTableState,
     pub auth_form: AuthFormState,
     pub tests_selected: usize,
@@ -416,7 +455,10 @@ impl AppState {
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             active_field: RequestField::Url,
+            body_kind: BodyKind::Json,
             body_buf: TextBuffer::default(),
+            body_scroll: 0,
+            pending_vim_key: None,
             kv_state: KvTableState::default(),
             auth_form: AuthFormState::default(),
             tests_selected: 0,
@@ -484,17 +526,22 @@ impl AppState {
 
     pub fn sync_forms_from_request(&mut self) {
         self.url_buf.set_text(&self.current_request.url);
-        let body_text = match &self.current_request.body {
-            RequestBody::None => String::new(),
-            RequestBody::Json(s) => s.clone(),
-            RequestBody::Raw { content, .. } => content.clone(),
-            RequestBody::FormUrlEncoded(items) => items
-                .iter()
-                .map(|kv| format!("{}={}", kv.key, kv.value))
-                .collect::<Vec<_>>()
-                .join("\n"),
+        let (kind, body_text) = match &self.current_request.body {
+            RequestBody::None => (BodyKind::None, String::new()),
+            RequestBody::Json(s) => (BodyKind::Json, s.clone()),
+            RequestBody::Raw { content, .. } => (BodyKind::Raw, content.clone()),
+            RequestBody::FormUrlEncoded(items) => (
+                BodyKind::Form,
+                items
+                    .iter()
+                    .map(|kv| format!("{}={}", kv.key, kv.value))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
         };
+        self.body_kind = kind;
         self.body_buf.set_text(body_text);
+        self.body_scroll = 0;
         self.auth_form = AuthFormState::from_config(&self.current_request.auth);
         self.kv_state.selected_row = 0;
         self.tests_selected = 0;
@@ -503,12 +550,54 @@ impl AppState {
     pub fn apply_forms_to_request(&mut self) {
         self.current_request.url = self.url_buf.as_str().to_string();
         let body_str = self.body_buf.as_str();
-        if body_str.trim().is_empty() {
-            self.current_request.body = RequestBody::None;
-        } else {
-            self.current_request.body = RequestBody::Json(body_str.to_string());
-        }
+        self.current_request.body = match self.body_kind {
+            BodyKind::None => RequestBody::None,
+            BodyKind::Json => {
+                if body_str.trim().is_empty() {
+                    RequestBody::None
+                } else {
+                    RequestBody::Json(body_str.to_string())
+                }
+            }
+            BodyKind::Raw => RequestBody::Raw {
+                content: body_str.to_string(),
+                content_type: Some("text/plain".to_string()),
+            },
+            BodyKind::Form => {
+                let items = body_str
+                    .lines()
+                    .filter_map(|l| {
+                        let (k, v) = l.split_once('=')?;
+                        Some(KeyValue::new(k.trim(), v.trim()))
+                    })
+                    .collect();
+                RequestBody::FormUrlEncoded(items)
+            }
+        };
         self.current_request.auth = self.auth_form.to_config();
+    }
+
+    pub fn format_json_body(&mut self) {
+        if self.body_kind != BodyKind::Json && self.body_kind != BodyKind::None {
+            return;
+        }
+        let raw = self.body_buf.as_str().trim();
+        if raw.is_empty() {
+            return;
+        }
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(val) => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    self.body_kind = BodyKind::Json;
+                    self.body_buf.set_text(pretty);
+                    self.apply_forms_to_request();
+                    self.status_message = "Formatted JSON".to_string();
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("Invalid JSON: {e}");
+            }
+        }
     }
 
     pub fn active_kv_list(&self) -> &[KeyValue] {
