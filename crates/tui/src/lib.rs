@@ -35,7 +35,8 @@ use xmres_storage::{ProjectStore, history::HistoryStore};
 
 use crate::editor::edit_in_external_editor;
 use crate::state::{
-    AppState, AuthKind, FocusPane, InputMode, ModalState, PaletteAction, RequestField, RequestTab,
+    AppState, AuthKind, FocusPane, InputMode, ModalState, PaletteAction, PickerView, RequestField,
+    RequestTab, autocomplete_path, load_dir_entries,
 };
 use crate::text_edit::TextBuffer;
 
@@ -97,12 +98,21 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
         Some((proj, envs, cols)) => AppState::new(proj, envs, cols, true),
         None => {
             let mut st = AppState::new(ProjectConfig::default(), vec![], vec![], false);
+            let recent = runtime.recent_store.list();
+            let view = if recent.is_empty() {
+                PickerView::Browse
+            } else {
+                PickerView::Recent
+            };
             st.modal = ModalState::ProjectPicker {
                 cwd: target_dir.clone(),
+                browse_dir: target_dir.clone(),
+                dir_entries: load_dir_entries(&target_dir),
+                dir_selected: 0,
                 path_input: TextBuffer::from_text(target_dir.display().to_string()),
-                recent: runtime.recent_store.list(),
-                selected: 0,
-                focus_input: false,
+                recent,
+                recent_selected: 0,
+                view,
                 error: None,
                 allow_dismiss: false,
             };
@@ -984,15 +994,22 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
         },
         ModalState::ProjectPicker {
             cwd,
+            browse_dir,
+            dir_entries,
+            dir_selected,
             path_input,
             recent,
-            selected,
-            focus_input,
+            recent_selected,
+            view,
             error,
             allow_dismiss,
         } => {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
-                let target = cwd.clone();
+                let target = if *view == PickerView::Browse {
+                    browse_dir.clone()
+                } else {
+                    cwd.clone()
+                };
                 let proj_name = target
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1008,54 +1025,132 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 return Ok(());
             }
 
-            match key.code {
-                KeyCode::Esc if *allow_dismiss => {
-                    state.modal = ModalState::None;
-                }
-                KeyCode::Char('q') if !*focus_input => {
-                    state.should_quit = true;
-                }
-                KeyCode::Tab | KeyCode::BackTab => {
-                    *focus_input = !*focus_input;
-                }
-                KeyCode::Up if !*focus_input => {
-                    *selected = selected.saturating_sub(1);
-                }
-                KeyCode::Down if !*focus_input => {
-                    if *selected + 1 < recent.len() {
-                        *selected += 1;
-                    }
-                }
-                KeyCode::Enter => {
-                    let chosen_path = if *focus_input || recent.is_empty() {
-                        PathBuf::from(path_input.as_str().trim())
-                    } else {
-                        recent[*selected].path.clone()
-                    };
+            if key.code == KeyCode::Esc && *allow_dismiss {
+                state.modal = ModalState::None;
+                return Ok(());
+            }
 
-                    match RuntimeCtx::open_dir(&chosen_path) {
-                        Ok((new_rt, Some((proj, envs, cols)))) => {
-                            *runtime = new_rt;
+            match *view {
+                PickerView::PathInput => match key.code {
+                    KeyCode::Tab => autocomplete_path(path_input),
+                    KeyCode::BackTab | KeyCode::Down => {
+                        *view = if recent.is_empty() {
+                            PickerView::Browse
+                        } else {
+                            PickerView::Recent
+                        };
+                    }
+                    KeyCode::Enter => {
+                        let chosen = PathBuf::from(path_input.as_str().trim());
+                        if let Some(msg) = try_open_project(&chosen, runtime)? {
+                            *error = Some(msg);
+                        } else {
+                            let (proj, envs, cols) = (
+                                runtime.store.load_project()?,
+                                runtime.store.list_environments()?,
+                                runtime.store.list_collections()?,
+                            );
                             state.reload_project(proj, envs, cols);
                             state.modal = ModalState::None;
                         }
-                        Ok((_, None)) => {
-                            *error = Some(format!(
-                                "No .xmres/project.yaml at `{}` (press Ctrl+N to init in current dir)",
-                                chosen_path.display()
-                            ));
-                        }
-                        Err(e) => {
-                            *error = Some(e.to_string());
+                    }
+                    _ => apply_text_key(key, path_input, false),
+                },
+                PickerView::Recent => match key.code {
+                    KeyCode::Char('q') => state.should_quit = true,
+                    KeyCode::Char('1') => *view = PickerView::Recent,
+                    KeyCode::Char('2') | KeyCode::Right => *view = PickerView::Browse,
+                    KeyCode::Tab => *view = PickerView::Browse,
+                    KeyCode::BackTab => *view = PickerView::PathInput,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *recent_selected = recent_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *recent_selected + 1 < recent.len() {
+                            *recent_selected += 1;
                         }
                     }
-                }
-                _ if *focus_input => apply_text_key(key, path_input, false),
-                _ => {}
+                    KeyCode::Enter if !recent.is_empty() => {
+                        let chosen = recent[*recent_selected].path.clone();
+                        if let Some(msg) = try_open_project(&chosen, runtime)? {
+                            *error = Some(msg);
+                        } else {
+                            let (proj, envs, cols) = (
+                                runtime.store.load_project()?,
+                                runtime.store.list_environments()?,
+                                runtime.store.list_collections()?,
+                            );
+                            state.reload_project(proj, envs, cols);
+                            state.modal = ModalState::None;
+                        }
+                    }
+                    _ => {}
+                },
+                PickerView::Browse => match key.code {
+                    KeyCode::Char('q') => state.should_quit = true,
+                    KeyCode::Char('1') => *view = PickerView::Recent,
+                    KeyCode::Tab => *view = PickerView::PathInput,
+                    KeyCode::BackTab => *view = PickerView::Recent,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *dir_selected = dir_selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *dir_selected + 1 < dir_entries.len() {
+                            *dir_selected += 1;
+                        }
+                    }
+                    KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                        if let Some(parent) = browse_dir.parent() {
+                            *browse_dir = parent.to_path_buf();
+                            *dir_entries = load_dir_entries(browse_dir);
+                            *dir_selected = 0;
+                            path_input.set_text(browse_dir.display().to_string());
+                            *error = None;
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                        if let Some(item) = dir_entries.get(*dir_selected).cloned() {
+                            if item.is_xmres_project && key.code == KeyCode::Enter {
+                                if let Some(msg) = try_open_project(&item.path, runtime)? {
+                                    *error = Some(msg);
+                                } else {
+                                    let (proj, envs, cols) = (
+                                        runtime.store.load_project()?,
+                                        runtime.store.list_environments()?,
+                                        runtime.store.list_collections()?,
+                                    );
+                                    state.reload_project(proj, envs, cols);
+                                    state.modal = ModalState::None;
+                                }
+                            } else {
+                                *browse_dir = item.path;
+                                *dir_entries = load_dir_entries(browse_dir);
+                                *dir_selected = 0;
+                                path_input.set_text(browse_dir.display().to_string());
+                                *error = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
     }
     Ok(())
+}
+
+fn try_open_project(chosen_path: &Path, runtime: &mut RuntimeCtx) -> Result<Option<String>> {
+    match RuntimeCtx::open_dir(chosen_path) {
+        Ok((new_rt, Some(_))) => {
+            *runtime = new_rt;
+            Ok(None)
+        }
+        Ok((_, None)) => Ok(Some(format!(
+            "No .xmres/project.yaml at `{}` (press Ctrl+N to init)",
+            chosen_path.display()
+        ))),
+        Err(e) => Ok(Some(e.to_string())),
+    }
 }
 
 fn execute_action(
@@ -1078,12 +1173,21 @@ fn execute_action(
         }
         PaletteAction::OpenProject => {
             let cwd = runtime.store.root().to_path_buf();
+            let recent = runtime.recent_store.list();
+            let view = if recent.is_empty() {
+                PickerView::Browse
+            } else {
+                PickerView::Recent
+            };
             state.modal = ModalState::ProjectPicker {
                 cwd: cwd.clone(),
+                browse_dir: cwd.clone(),
+                dir_entries: load_dir_entries(&cwd),
+                dir_selected: 0,
                 path_input: TextBuffer::from_text(cwd.display().to_string()),
-                recent: runtime.recent_store.list(),
-                selected: 0,
-                focus_input: false,
+                recent,
+                recent_selected: 0,
+                view,
                 error: None,
                 allow_dismiss: state.project_loaded,
             };

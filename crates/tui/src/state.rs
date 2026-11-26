@@ -310,15 +310,126 @@ impl PaletteAction {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerView {
+    Recent,
+    Browse,
+    PathInput,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntryItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_xmres_project: bool,
+}
+
+pub fn load_dir_entries(dir: &std::path::Path) -> Vec<DirEntryItem> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<DirEntryItem> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let is_xmres_project = path.join(".xmres").join("project.yaml").exists();
+            Some(DirEntryItem {
+                name,
+                path,
+                is_xmres_project,
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.is_xmres_project
+            .cmp(&a.is_xmres_project)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}
+
+pub fn autocomplete_path(buf: &mut TextBuffer) {
+    let raw = buf.as_str().trim();
+    if raw.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(raw);
+    let (parent, prefix) = if raw.ends_with('/') {
+        (path.as_path(), "")
+    } else {
+        let p = path.parent().unwrap_or_else(|| std::path::Path::new("/"));
+        let pref = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        (p, pref)
+    };
+
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut matches: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            if !e.path().is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(prefix) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+
+    if matches.is_empty() {
+        return;
+    }
+
+    let completed = if matches.len() == 1 {
+        let mut p = parent.join(&matches[0]).display().to_string();
+        if !p.ends_with('/') {
+            p.push('/');
+        }
+        p
+    } else {
+        let first = &matches[0];
+        let mut common_len = first.len();
+        for m in &matches[1..] {
+            common_len = first
+                .chars()
+                .zip(m.chars())
+                .take(common_len)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
+        }
+        let common = &first[..common_len];
+        parent.join(common).display().to_string()
+    };
+
+    buf.set_text(completed);
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalState {
     None,
     ProjectPicker {
         cwd: PathBuf,
+        browse_dir: PathBuf,
+        dir_entries: Vec<DirEntryItem>,
+        dir_selected: usize,
         path_input: TextBuffer,
         recent: Vec<RecentProject>,
-        selected: usize,
-        focus_input: bool,
+        recent_selected: usize,
+        view: PickerView,
         error: Option<String>,
         allow_dismiss: bool,
     },

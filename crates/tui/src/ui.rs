@@ -9,7 +9,8 @@ use xmres_core::{ApiKeyLocation, HttpMethod};
 
 use crate::json_hl::highlight_json;
 use crate::state::{
-    AppState, AuthKind, FocusPane, InputMode, ModalState, RequestField, RequestTab, ResponseTab,
+    AppState, AuthKind, FocusPane, InputMode, ModalState, PickerView, RequestField, RequestTab,
+    ResponseTab,
 };
 use crate::text_edit::TextBuffer;
 
@@ -860,10 +861,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
 fn draw_project_picker(frame: &mut Frame, state: &AppState) {
     let ModalState::ProjectPicker {
         cwd,
+        browse_dir,
+        dir_entries,
+        dir_selected,
         path_input,
         recent,
-        selected,
-        focus_input,
+        recent_selected,
+        view,
         error,
         allow_dismiss,
     } = &state.modal
@@ -871,7 +875,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
         return;
     };
 
-    let area = centered_rect(72, 65, frame.area());
+    let area = centered_rect(82, 74, frame.area());
     frame.render_widget(Clear, area);
 
     let title = if *allow_dismiss {
@@ -889,39 +893,46 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Length(3),
-            Constraint::Min(5),
+            Constraint::Min(8),
             Constraint::Length(2),
         ])
         .split(inner);
 
     frame.render_widget(
-        Paragraph::new(format!(" Current dir: {}", cwd.display()))
+        Paragraph::new(format!(" Current: {}", cwd.display()))
             .style(Style::default().fg(Color::Gray)),
         chunks[0],
     );
 
-    let input_style = if *focus_input {
+    let input_active = *view == PickerView::PathInput;
+    let input_style = if input_active {
         Style::default().fg(Color::Yellow)
     } else {
-        Style::default()
+        Style::default().fg(Color::DarkGray)
     };
     let mut input_spans = vec![Span::raw(" ")];
-    input_spans.extend(render_inline_with_cursor(path_input, *focus_input));
+    input_spans.extend(render_inline_with_cursor(path_input, input_active));
     frame.render_widget(
         Paragraph::new(Line::from(input_spans)).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(input_style)
-                .title("Project Path (Tab: toggle input/list, Enter: Open)"),
+                .title("Project Path (Tab: Autocomplete, Down: Switch Panel, Enter: Open)"),
         ),
         chunks[1],
     );
 
-    let items: Vec<ListItem> = if recent.is_empty() {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(chunks[2]);
+
+    let recent_active = *view == PickerView::Recent;
+    let recent_items: Vec<ListItem> = if recent.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "  (no recent projects yet — press Ctrl+N to init in current dir)",
+            " (no recent projects)",
             Style::default().fg(Color::DarkGray),
         )))]
     } else {
@@ -929,23 +940,78 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let is_sel = !*focus_input && i == *selected;
+                let is_sel = recent_active && i == *recent_selected;
                 let style = if is_sel {
                     Style::default().bg(Color::DarkGray).fg(Color::Yellow)
                 } else {
                     Style::default()
                 };
-                ListItem::new(format!("  {}  ({})", p.name, p.path.display())).style(style)
+                ListItem::new(format!(" {} ({})", p.name, p.path.display())).style(style)
             })
             .collect()
     };
     frame.render_widget(
-        List::new(items).block(
+        List::new(recent_items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Recent Projects"),
+                .border_style(if recent_active {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                })
+                .title("Recent Projects (1)"),
         ),
-        chunks[2],
+        panes[0],
+    );
+
+    let browse_active = *view == PickerView::Browse;
+    let dir_items: Vec<ListItem> = if dir_entries.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            " (no subfolders — Backspace for parent)",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        dir_entries
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let is_sel = browse_active && i == *dir_selected;
+                let badge = if d.is_xmres_project {
+                    Span::styled(
+                        " [xmres]",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("")
+                };
+                let line = Line::from(vec![
+                    Span::raw(if is_sel { "▸ " } else { "  " }),
+                    Span::raw(format!("{}/", d.name)),
+                    badge,
+                ]);
+                let style = if is_sel {
+                    Style::default().bg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(line).style(style)
+            })
+            .collect()
+    };
+    frame.render_widget(
+        List::new(dir_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(if browse_active {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                })
+                .title(format!("Browse: {} (2)", browse_dir.display())),
+        ),
+        panes[1],
     );
 
     let footer_msg = if let Some(err) = error {
@@ -954,7 +1020,9 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
             Style::default().fg(Color::Red),
         ))
     } else {
-        Line::from(" Enter: Open  •  Ctrl+N: Init .xmres in current dir  •  q: Quit")
+        Line::from(
+            " Tab: Switch Panel (PathInput/Recent/Browse)  •  Browse: Enter=Open/CD, Backspace=Up  •  Ctrl+N: Init here",
+        )
     };
     frame.render_widget(
         Paragraph::new(footer_msg).wrap(Wrap { trim: false }),
