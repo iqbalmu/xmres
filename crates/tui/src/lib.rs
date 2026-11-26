@@ -31,6 +31,7 @@ use xmres_core::{
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
 use xmres_storage::recent::RecentProjectsStore;
+use xmres_storage::session::{SavedSession, SavedTabState, SessionStore};
 use xmres_storage::{ProjectStore, history::HistoryStore};
 
 use crate::editor::edit_in_external_editor;
@@ -96,42 +97,80 @@ impl RuntimeCtx {
 }
 
 pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
+    let explicit_arg = initial_path.is_some();
     let target_dir = match initial_path {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
 
+    let session_store = SessionStore::default_location();
+    let saved_session = session_store.load();
+
     let (mut runtime, loaded) = RuntimeCtx::open_dir(&target_dir)?;
-    let mut state = match loaded {
-        Some((proj, envs, cols)) => {
-            let mut st = AppState::new(ProjectConfig::default(), vec![], vec![], false);
-            st.open_or_switch_project(target_dir.clone(), proj, envs, cols);
-            st
+    let mut state = AppState::new(ProjectConfig::default(), vec![], vec![], false);
+
+    if let Some(ref sess) = saved_session {
+        for saved_tab in &sess.tabs {
+            if let Ok((_, Some((proj, envs, cols)))) = RuntimeCtx::open_dir(&saved_tab.root) {
+                state.open_or_switch_project(saved_tab.root.clone(), proj, envs, cols);
+                if let Some(env_name) = &saved_tab.active_env
+                    && let Some(idx) = state.environments.iter().position(|e| &e.name == env_name)
+                {
+                    state.active_env_idx = idx;
+                }
+                if let Some(req_id) = &saved_tab.selected_request_id {
+                    let entries = state.flattened_entries();
+                    if let Some(pos) = entries.iter().position(|e| &e.request.id == req_id) {
+                        state.selected_entry_idx = pos;
+                        state.load_selected_entry();
+                    }
+                }
+                if let Some(draft) = &saved_tab.draft_request {
+                    state.current_request = draft.clone();
+                    state.sync_forms_from_request();
+                }
+                state.save_active_tab_snapshot();
+            }
         }
-        None => {
-            let mut st = AppState::new(ProjectConfig::default(), vec![], vec![], false);
-            let recent = runtime.recent_store.list();
-            let view = if recent.is_empty() {
-                PickerView::Browse
-            } else {
-                PickerView::Recent
-            };
-            st.modal = ModalState::ProjectPicker {
-                cwd: target_dir.clone(),
-                browse_dir: target_dir.clone(),
-                dir_entries: load_dir_entries(&target_dir),
-                dir_selected: 0,
-                path_input: TextBuffer::from_text(target_dir.display().to_string()),
-                recent,
-                recent_selected: 0,
-                view,
-                editing: false,
-                error: None,
-                allow_dismiss: false,
-            };
-            st
-        }
-    };
+        state.show_sidebar = sess.show_sidebar;
+    }
+
+    if let Some((proj, envs, cols)) = loaded {
+        state.open_or_switch_project(target_dir.clone(), proj, envs, cols);
+        runtime.sync_to_root(&state.project_root);
+    } else if !explicit_arg && !state.tabs.is_empty() {
+        let idx = saved_session
+            .as_ref()
+            .map(|s| s.active_tab_idx.min(state.tabs.len() - 1))
+            .unwrap_or(0);
+        state.restore_tab(idx);
+        runtime.sync_to_root(&state.project_root);
+    } else if !explicit_arg && let Some(scratch) = saved_session.and_then(|s| s.scratchpad_request)
+    {
+        state.current_request = scratch;
+        state.sync_forms_from_request();
+        state.enter_scratchpad();
+    } else {
+        let recent = runtime.recent_store.list();
+        let view = if recent.is_empty() {
+            PickerView::Browse
+        } else {
+            PickerView::Recent
+        };
+        state.modal = ModalState::ProjectPicker {
+            cwd: target_dir.clone(),
+            browse_dir: target_dir.clone(),
+            dir_entries: load_dir_entries(&target_dir),
+            dir_selected: 0,
+            path_input: TextBuffer::from_text(target_dir.display().to_string()),
+            recent,
+            recent_selected: 0,
+            view,
+            editing: false,
+            error: None,
+            allow_dismiss: false,
+        };
+    }
 
     let client = HttpClient::new();
 
@@ -151,7 +190,38 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
+    save_session_state(&mut state, &session_store);
+
     res
+}
+
+fn save_session_state(state: &mut AppState, session_store: &SessionStore) {
+    state.apply_forms_to_request();
+    if state.project_loaded {
+        state.save_active_tab_snapshot();
+    }
+    let tabs: Vec<SavedTabState> = state
+        .tabs
+        .iter()
+        .map(|t| SavedTabState {
+            root: t.root.clone(),
+            active_env: t.environments.get(t.active_env_idx).map(|e| e.name.clone()),
+            selected_request_id: Some(t.current_request.id.clone()),
+            draft_request: Some(t.current_request.clone()),
+        })
+        .collect();
+    let scratchpad_request = if !state.project_loaded && state.tabs.is_empty() {
+        Some(state.current_request.clone())
+    } else {
+        None
+    };
+    let sess = SavedSession {
+        tabs,
+        active_tab_idx: state.active_tab_idx,
+        show_sidebar: state.show_sidebar,
+        scratchpad_request,
+    };
+    let _ = session_store.save(&sess);
 }
 
 async fn run_event_loop(
