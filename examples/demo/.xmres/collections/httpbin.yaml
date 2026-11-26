@@ -1,0 +1,32 @@
+id: httpbin
+name: HTTPBin
+description: Sample collection for headers, query, auth, and echo testing
+requests:
+  - id: anything.echo
+    name: Echo Request
+    method: POST
+    url: https://httpbin.org/anything
+    query:
+      - key: source
+        value: xmres
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: X-Demo-Client
+        value: xmres-tui
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: json
+      data: |-
+        {
+          "hello": "world",
+          "tool": "xmres"
+        }
+    tests:
+      - status == 200
+      - body.args.source == "xmres"
+      - body.json.tool == "xmres"

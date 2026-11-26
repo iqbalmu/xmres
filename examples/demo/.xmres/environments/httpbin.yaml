@@ -1,0 +1,6 @@
+name: httpbin
+variables:
+  base_url: https://httpbin.org
+secrets:
+  demo_token:
+    source: auto

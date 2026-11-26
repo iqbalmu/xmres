@@ -43,15 +43,14 @@ xmres history --search users
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` | Switch focus (Collections / Request / Response) |
+| `1` / `2` / `3` | Switch focus (Collections / Request / Response) |
+| `Tab` / `Shift+Tab` | Switch sub-tabs within active pane (Body/Headers/Query/Auth/Tests or Response tabs) |
 | `r` | Send current request |
 | `Esc` | Cancel in-flight request / Exit Insert mode |
 | `m` | Cycle HTTP method |
 | `E` | Switch environment |
 | `i` / `u` / `b` | Enter Insert mode (current field / URL / Body) |
 | `e` | Open current Body/Tab in `$EDITOR` |
-| `1`–`5` | Switch Request tab (Body, Headers, Query, Auth, Tests) |
-| `[` / `]` | Switch Response tab (Body, Headers, Tests, cURL) |
 | `s` / `n` | Save request / New request |
 | `Ctrl+P` | Open Command Palette |
 | `q` | Quit |

@@ -130,7 +130,7 @@ fn draw_collections(frame: &mut Frame, area: Rect, state: &AppState) {
         Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
-            .title("Collections"),
+            .title("[1] Collections"),
     );
     frame.render_widget(list, area);
 }
@@ -140,7 +140,7 @@ fn draw_request_pane(frame: &mut Frame, area: Rect, state: &AppState) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(format!("Request: {}", state.current_request.name));
+        .title(format!("[2] Request: {}", state.current_request.name));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -225,12 +225,12 @@ fn draw_response_pane(frame: &mut Frame, area: Rect, state: &AppState) {
     let title = match &state.last_result {
         Some(res) => match &res.response {
             Some(resp) => format!(
-                "Response | {} {} | {}ms | {}B | {}",
+                "[3] Response | {} {} | {}ms | {}B | {}",
                 resp.status, resp.status_text, resp.duration_ms, resp.size_bytes, resp.protocol
             ),
-            None => format!("Response | ERROR | {}ms", res.duration_ms),
+            None => format!("[3] Response | ERROR | {}ms", res.duration_ms),
         },
-        None => "Response (press 'r' to send request)".to_string(),
+        None => "[3] Response (press 'r' to send request)".to_string(),
     };
 
     let outer = Block::default()
@@ -310,7 +310,7 @@ fn draw_response_pane(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
-    let help = "Tab:Focus | r:Send | m:Method | E:Env | i:Edit | e:$EDITOR | s:Save | n:New | Ctrl+P:Palette | q:Quit";
+    let help = "1-3:Pane | Tab/S-Tab:SubTab | r:Send | m:Method | E:Env | i:Edit | e:$EDITOR | s:Save | n:New | Ctrl+P:Palette | q:Quit";
     let text = format!(" {}\n {}", state.status_message, help);
     frame.render_widget(
         Paragraph::new(text).style(Style::default().fg(Color::Gray)),

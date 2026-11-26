@@ -55,12 +55,22 @@ impl RequestTab {
 
     pub fn title(self) -> &'static str {
         match self {
-            RequestTab::Body => "1:Body",
-            RequestTab::Headers => "2:Headers",
-            RequestTab::Query => "3:Query",
-            RequestTab::Auth => "4:Auth",
-            RequestTab::Tests => "5:Tests",
+            RequestTab::Body => "Body",
+            RequestTab::Headers => "Headers",
+            RequestTab::Query => "Query",
+            RequestTab::Auth => "Auth",
+            RequestTab::Tests => "Tests",
         }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 

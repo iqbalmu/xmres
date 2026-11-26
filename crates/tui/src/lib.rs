@@ -222,8 +222,19 @@ fn handle_key(
         },
         InputMode::Normal => match key.code {
             KeyCode::Char('q') => state.should_quit = true,
-            KeyCode::Tab => state.focus = state.focus.next(),
-            KeyCode::BackTab => state.focus = state.focus.prev(),
+            KeyCode::Char('1') => state.focus = FocusPane::Collections,
+            KeyCode::Char('2') => state.focus = FocusPane::Request,
+            KeyCode::Char('3') => state.focus = FocusPane::Response,
+            KeyCode::Tab => match state.focus {
+                FocusPane::Request => switch_request_tab(state, state.request_tab.next()),
+                FocusPane::Response => state.response_tab = state.response_tab.next(),
+                FocusPane::Collections => {}
+            },
+            KeyCode::BackTab => match state.focus {
+                FocusPane::Request => switch_request_tab(state, state.request_tab.prev()),
+                FocusPane::Response => state.response_tab = state.response_tab.prev(),
+                FocusPane::Collections => {}
+            },
             KeyCode::Char('r') => {
                 execute_action(
                     PaletteAction::SendRequest,
@@ -309,11 +320,6 @@ fn handle_key(
                 state.active_field = RequestField::BodyOrTabText;
                 state.mode = InputMode::Insert;
             }
-            KeyCode::Char('1') => switch_request_tab(state, RequestTab::Body),
-            KeyCode::Char('2') => switch_request_tab(state, RequestTab::Headers),
-            KeyCode::Char('3') => switch_request_tab(state, RequestTab::Query),
-            KeyCode::Char('4') => switch_request_tab(state, RequestTab::Auth),
-            KeyCode::Char('5') => switch_request_tab(state, RequestTab::Tests),
             KeyCode::Char('[') => state.response_tab = state.response_tab.prev(),
             KeyCode::Char(']') => state.response_tab = state.response_tab.next(),
             KeyCode::Char('j') | KeyCode::Down => match state.focus {
