@@ -7,7 +7,7 @@ use crate::error::{CoreError, Result};
 use crate::model::{AuthConfig, KeyValue, RequestBody, RequestSpec};
 
 static VAR_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"\\?\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
 
 #[derive(Debug, Clone, Default)]
 pub struct VariableContext {
@@ -34,18 +34,25 @@ impl VariableContext {
             .map(String::as_str)
     }
 
+    /// Interpolates `{{var}}` placeholders. Prefix with a backslash (`\{{var}}`)
+    /// to emit a literal `{{var}}` without variable resolution.
     pub fn interpolate(&self, input: &str) -> Result<String> {
         let mut out = String::with_capacity(input.len());
         let mut last = 0;
 
         for caps in VAR_PATTERN.captures_iter(input) {
             let full = caps.get(0).expect("capture 0");
-            let name = caps.get(1).expect("capture 1").as_str();
             out.push_str(&input[last..full.start()]);
-            let val = self.get(name).ok_or_else(|| {
-                CoreError::VariableResolution(format!("unresolved variable `{{{{{name}}}}}`"))
-            })?;
-            out.push_str(val);
+
+            if full.as_str().starts_with('\\') {
+                out.push_str(&full.as_str()[1..]);
+            } else {
+                let name = caps.get(1).expect("capture 1").as_str();
+                let val = self.get(name).ok_or_else(|| {
+                    CoreError::VariableResolution(format!("unresolved variable `{{{{{name}}}}}`"))
+                })?;
+                out.push_str(val);
+            }
             last = full.end();
         }
         out.push_str(&input[last..]);
@@ -97,6 +104,12 @@ impl VariableContext {
             }
         };
 
+        resolved.tests = req
+            .tests
+            .iter()
+            .map(|expr| self.interpolate(expr))
+            .collect::<Result<Vec<_>>>()?;
+
         Ok(resolved)
     }
 }
@@ -134,6 +147,17 @@ mod tests {
     }
 
     #[test]
+    fn supports_escaped_literal_braces() {
+        let mut ctx = VariableContext::new();
+        ctx.insert("name", "ada");
+
+        let out = ctx
+            .interpolate(r#"hello {{name}}, literal \{{not_a_var}}"#)
+            .unwrap();
+        assert_eq!(out, "hello ada, literal {{not_a_var}}");
+    }
+
+    #[test]
     fn fails_on_missing_variable() {
         let ctx = VariableContext::new();
         let err = ctx.interpolate("{{missing}}/path").unwrap_err();
@@ -141,10 +165,11 @@ mod tests {
     }
 
     #[test]
-    fn resolves_full_request() {
+    fn resolves_full_request_including_tests() {
         let mut ctx = VariableContext::new();
         ctx.insert("host", "http://localhost:8080");
         ctx.insert("api_key", "secret-key");
+        ctx.insert("expected_id", "42");
 
         let req = RequestSpec {
             url: "{{host}}/items".into(),
@@ -153,6 +178,7 @@ mod tests {
                 token: "{{api_key}}".into(),
             },
             body: RequestBody::Json(r#"{"key":"{{api_key}}"}"#.into()),
+            tests: vec!["body.id == {{expected_id}}".into()],
             ..Default::default()
         };
 
@@ -169,5 +195,6 @@ mod tests {
             resolved.body,
             RequestBody::Json(r#"{"key":"secret-key"}"#.into())
         );
+        assert_eq!(resolved.tests, vec!["body.id == 42".to_string()]);
     }
 }

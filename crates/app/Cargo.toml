@@ -1,0 +1,20 @@
+[package]
+name = "xmres-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xmres-core.workspace = true
+xmres-http-client.workspace = true
+xmres-storage.workspace = true
+xmres-secrets.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

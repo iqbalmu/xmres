@@ -9,9 +9,7 @@ xmres-core.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-thiserror.workspace = true
 chrono.workspace = true
-url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

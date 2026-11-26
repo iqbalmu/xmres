@@ -1,16 +1,44 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use reqwest::{Method, Version};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use xmres_core::{
-    ApiKeyLocation, AuthConfig, ExecutionResult, HttpMethod, RequestBody, RequestSpec, ResponseData,
-};
+use xmres_core::request::{NormalizedBody, normalize_request};
+use xmres_core::{ExecutionResult, HttpMethod, RequestSpec, ResponseData};
+
+/// Default response body buffer cap (10 MB) to prevent unbounded memory growth.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct HttpClientConfig {
+    pub max_response_bytes: usize,
+}
+
+impl Default for HttpClientConfig {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+/// Transport boundary for executing HTTP requests (enables mocking and Phase 2 middleware).
+pub trait HttpTransport: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        req: &'a RequestSpec,
+        default_timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>>;
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     client: reqwest::Client,
+    config: HttpClientConfig,
 }
 
 impl Default for HttpClient {
@@ -20,12 +48,17 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
+    pub fn try_new(config: HttpClientConfig) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder().use_rustls_tls().build()?;
+        Ok(Self { client, config })
+    }
+
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .build()
-            .expect("reqwest client initialization");
-        Self { client }
+        Self::try_new(HttpClientConfig::default()).expect("reqwest client initialization")
+    }
+
+    pub fn with_config(config: HttpClientConfig) -> Self {
+        Self::try_new(config).expect("reqwest client initialization")
     }
 
     pub async fn execute(
@@ -37,90 +70,33 @@ impl HttpClient {
         let id = Uuid::new_v4();
         let timestamp = Utc::now();
         let timeout_ms = req.timeout_ms.unwrap_or(default_timeout_ms).max(1);
+        let normalized = normalize_request(req);
 
-        let method = to_reqwest_method(req.method);
+        let method = to_reqwest_method(normalized.method);
         let mut builder = self
             .client
-            .request(method, &req.url)
+            .request(method, &normalized.url)
             .timeout(Duration::from_millis(timeout_ms));
 
-        let mut query_pairs: Vec<(&str, &str)> = req
-            .query
-            .iter()
-            .filter(|q| q.enabled && !q.key.is_empty())
-            .map(|q| (q.key.as_str(), q.value.as_str()))
-            .collect();
-
-        if let AuthConfig::ApiKey {
-            key,
-            value,
-            location: ApiKeyLocation::Query,
-        } = &req.auth
-        {
-            query_pairs.push((key.as_str(), value.as_str()));
+        if !normalized.query.is_empty() {
+            builder = builder.query(&normalized.query);
         }
 
-        if !query_pairs.is_empty() {
-            builder = builder.query(&query_pairs);
+        for (k, v) in &normalized.headers {
+            builder = builder.header(k, v);
         }
 
-        for h in req
-            .headers
-            .iter()
-            .filter(|h| h.enabled && !h.key.is_empty())
-        {
-            builder = builder.header(&h.key, &h.value);
+        if let Some((username, password)) = &normalized.basic_auth {
+            builder = builder.basic_auth(username, Some(password));
         }
 
-        match &req.auth {
-            AuthConfig::None => {}
-            AuthConfig::Bearer { token } => {
-                builder = builder.bearer_auth(token);
+        match normalized.body {
+            NormalizedBody::None => {}
+            NormalizedBody::Text(body) => {
+                builder = builder.body(body);
             }
-            AuthConfig::Basic { username, password } => {
-                builder = builder.basic_auth(username, Some(password));
-            }
-            AuthConfig::ApiKey {
-                key,
-                value,
-                location: ApiKeyLocation::Header,
-            } => {
-                builder = builder.header(key, value);
-            }
-            AuthConfig::ApiKey {
-                location: ApiKeyLocation::Query,
-                ..
-            } => {}
-        }
-
-        match &req.body {
-            RequestBody::None => {}
-            RequestBody::Json(json) => {
-                if !req
-                    .headers
-                    .iter()
-                    .any(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type"))
-                {
-                    builder = builder.header("Content-Type", "application/json");
-                }
-                builder = builder.body(json.clone());
-            }
-            RequestBody::Raw {
-                content,
-                content_type,
-            } => {
-                if let Some(ct) = content_type {
-                    builder = builder.header("Content-Type", ct);
-                }
-                builder = builder.body(content.clone());
-            }
-            RequestBody::FormUrlEncoded(items) => {
-                let form: Vec<(&str, &str)> = items
-                    .iter()
-                    .filter(|i| i.enabled && !i.key.is_empty())
-                    .map(|i| (i.key.as_str(), i.value.as_str()))
-                    .collect();
-                builder = builder.form(&form);
+            NormalizedBody::FormUrlEncoded(pairs) => {
+                builder = builder.form(&pairs);
             }
         }
 
@@ -147,23 +123,12 @@ impl HttpClient {
 
         let resp_res = tokio::select! {
             _ = cancel.cancelled() => {
-                return ExecutionResult {
-                    id,
-                    timestamp,
-                    request_id: Some(req.id.clone()),
-                    request_name: req.name.clone(),
-                    method: req.method,
-                    resolved_url,
-                    response: None,
-                    error: Some("request cancelled".to_string()),
-                    assertions: Vec::new(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                };
+                return cancelled_result(id, timestamp, req, resolved_url, started);
             }
             res = self.client.execute(built) => res,
         };
 
-        let resp = match resp_res {
+        let mut resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 let msg = if e.is_timeout() {
@@ -188,6 +153,7 @@ impl HttpClient {
             }
         };
 
+        let ttfb_ms = started.elapsed().as_millis() as u64;
         let status = resp.status().as_u16();
         let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
         let protocol = format_version(resp.version());
@@ -203,23 +169,46 @@ impl HttpClient {
             .filter_map(|v| v.to_str().ok().map(ToString::to_string))
             .collect();
 
-        let body_bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                return ExecutionResult {
-                    id,
-                    timestamp,
-                    request_id: Some(req.id.clone()),
-                    request_name: req.name.clone(),
-                    method: req.method,
-                    resolved_url,
-                    response: None,
-                    error: Some(format!("failed reading response body: {e}")),
-                    assertions: Vec::new(),
-                    duration_ms: started.elapsed().as_millis() as u64,
-                };
+        // Stream response body with cancellation support and max size protection.
+        let max_bytes = self.config.max_response_bytes;
+        let mut body_bytes = Vec::new();
+        let mut truncated = false;
+
+        loop {
+            let next_chunk = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return cancelled_result(id, timestamp, req, resolved_url, started);
+                }
+                chunk = resp.chunk() => chunk,
+            };
+
+            match next_chunk {
+                Ok(Some(chunk)) => {
+                    if body_bytes.len() + chunk.len() > max_bytes {
+                        let remaining = max_bytes.saturating_sub(body_bytes.len());
+                        body_bytes.extend_from_slice(&chunk[..remaining]);
+                        truncated = true;
+                        break;
+                    }
+                    body_bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return ExecutionResult {
+                        id,
+                        timestamp,
+                        request_id: Some(req.id.clone()),
+                        request_name: req.name.clone(),
+                        method: req.method,
+                        resolved_url,
+                        response: None,
+                        error: Some(format!("failed reading response body: {e}")),
+                        assertions: Vec::new(),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
             }
-        };
+        }
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let size_bytes = body_bytes.len();
@@ -238,6 +227,8 @@ impl HttpClient {
                 body: body_bytes,
                 size_bytes,
                 duration_ms,
+                ttfb_ms: Some(ttfb_ms),
+                truncated,
                 protocol,
                 cookies,
             }),
@@ -245,6 +236,38 @@ impl HttpClient {
             assertions: Vec::new(),
             duration_ms,
         }
+    }
+}
+
+impl HttpTransport for HttpClient {
+    fn execute<'a>(
+        &'a self,
+        req: &'a RequestSpec,
+        default_timeout_ms: u64,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
+        Box::pin(HttpClient::execute(self, req, default_timeout_ms, cancel))
+    }
+}
+
+fn cancelled_result(
+    id: Uuid,
+    timestamp: chrono::DateTime<Utc>,
+    req: &RequestSpec,
+    resolved_url: String,
+    started: Instant,
+) -> ExecutionResult {
+    ExecutionResult {
+        id,
+        timestamp,
+        request_id: Some(req.id.clone()),
+        request_name: req.name.clone(),
+        method: req.method,
+        resolved_url,
+        response: None,
+        error: Some("request cancelled".to_string()),
+        assertions: Vec::new(),
+        duration_ms: started.elapsed().as_millis() as u64,
     }
 }
 
@@ -277,7 +300,7 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use xmres_core::KeyValue;
+    use xmres_core::{AuthConfig, KeyValue};
 
     #[tokio::test]
     async fn executes_get_and_post_against_mock_server() {
@@ -305,7 +328,34 @@ mod tests {
         assert!(res.error.is_none());
         let resp = res.response.unwrap();
         assert_eq!(resp.status, 200);
+        assert!(resp.ttfb_ms.is_some());
+        assert!(!resp.truncated);
         assert!(resp.body_text().contains("true"));
+    }
+
+    #[tokio::test]
+    async fn truncates_response_exceeding_max_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(1024)))
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::with_config(HttpClientConfig {
+            max_response_bytes: 128,
+        });
+        let req = RequestSpec {
+            method: HttpMethod::Get,
+            url: format!("{}/big", server.uri()),
+            ..Default::default()
+        };
+
+        let res = client.execute(&req, 5000, CancellationToken::new()).await;
+        assert!(res.error.is_none());
+        let resp = res.response.unwrap();
+        assert!(resp.truncated);
+        assert_eq!(resp.body.len(), 128);
     }
 
     #[tokio::test]

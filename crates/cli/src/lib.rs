@@ -1,15 +1,15 @@
 //! CLI automation interface for `xmres`.
 
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
-use xmres_core::testing::evaluate_assertions;
-use xmres_core::{Environment, ExecutionResult, RequestSpec, VariableContext, curl, openapi};
+use xmres_app::{ExecuteOptions, WorkspaceService};
+use xmres_core::{Environment, ExecutionResult, format_bytes, openapi};
 use xmres_http_client::HttpClient;
-use xmres_secrets::{CompositeSecretStore, SecretStore};
-use xmres_storage::{ProjectStore, history::HistoryStore};
+use xmres_storage::history::HistoryStore;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,6 +24,9 @@ struct Cli {
         help = "Project root directory (defaults to current dir)"
     )]
     project: Option<PathBuf>,
+
+    #[arg(long, global = true, help = "Disable colored output")]
+    no_color: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -42,9 +45,11 @@ enum Commands {
         target: String,
         #[arg(long)]
         env: Option<String>,
-        #[arg(long, help = "Print cURL command instead of sending")]
+        #[arg(long, help = "Print cURL command instead of sending (secrets masked by default)")]
         curl: bool,
-        #[arg(long, help = "Output ExecutionResult as JSON")]
+        #[arg(long, help = "Reveal resolved secret values when printing --curl")]
+        show_secrets: bool,
+        #[arg(long, help = "Output masked ExecutionResult as JSON")]
         json: bool,
     },
     /// Run assertion tests for a collection or all collections
@@ -53,7 +58,7 @@ enum Commands {
         collection: Option<String>,
         #[arg(long)]
         env: Option<String>,
-        #[arg(long, help = "Output test results as JSON")]
+        #[arg(long, help = "Output masked test results as JSON")]
         json: bool,
     },
     /// Import API specs
@@ -92,11 +97,14 @@ enum ImportKind {
 
 #[derive(Debug, Subcommand)]
 enum SecretAction {
-    /// Store a secret value for an environment
+    /// Store a secret value for an environment (reads from --stdin or hidden prompt if value omitted)
     Set {
         env: String,
         key: String,
-        value: String,
+        /// Optional inline value (prefer omitting or using --stdin to avoid shell history)
+        value: Option<String>,
+        #[arg(long, help = "Read secret value from stdin")]
+        stdin: bool,
         #[arg(long, help = "Store in OS keyring instead of .xmres/.secrets.local")]
         keyring: bool,
     },
@@ -139,7 +147,7 @@ pub async fn run() -> Result<i32> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
-    let store = ProjectStore::new(&root);
+    let svc = WorkspaceService::new(&root);
 
     match cli.command {
         Commands::Init { name } => {
@@ -149,11 +157,11 @@ pub async fn run() -> Result<i32> {
                     .unwrap_or("xmres-project")
                     .to_string()
             });
-            let cfg = store.init_project(&proj_name)?;
+            let cfg = svc.store().init_project(&proj_name)?;
             println!(
                 "Initialized xmres project `{}` at {}",
                 cfg.name,
-                store.xmres_dir().display()
+                svc.store().xmres_dir().display()
             );
             Ok(0)
         }
@@ -161,72 +169,85 @@ pub async fn run() -> Result<i32> {
             target,
             env,
             curl: as_curl,
+            show_secrets,
             json,
         } => {
-            let proj = store.load_project()?;
-            let req = find_request(&store, &target)?;
-            let (ctx, secrets) = build_variable_context(
-                &store,
-                env.as_deref().or(proj.default_environment.as_deref()),
-            )?;
-            let resolved = ctx.resolve_request(&req)?;
+            let proj = svc.store().load_project()?;
+            let req = svc.find_request(&target)?;
+            let selected_env = env.as_deref().or(proj.default_environment.as_deref());
+            let strict_env = env.is_some();
 
             if as_curl {
-                println!("{}", curl::to_curl(&resolved));
+                let cmd = svc.to_curl(&req, selected_env, strict_env, show_secrets)?;
+                println!("{cmd}");
                 return Ok(0);
             }
 
             let client = HttpClient::new();
-            let mut result = client
-                .execute(&resolved, proj.timeout_ms, CancellationToken::new())
-                .await;
-            result.assertions = evaluate_assertions(&req.tests, result.response.as_ref());
+            let executed = svc
+                .execute_request(
+                    &client,
+                    &req,
+                    ExecuteOptions {
+                        env_name: selected_env,
+                        strict_env,
+                        default_timeout_ms: proj.timeout_ms,
+                        record_history: true,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
 
-            if let Ok(history) = HistoryStore::open(&store.history_db_path()) {
-                let s_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                let _ = history.record(&result, &s_refs);
-            }
-
+            let masked = executed.masked();
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                println!("{}", serde_json::to_string_pretty(&masked)?);
             } else {
-                print_execution_summary(&result);
+                print_execution_summary(&masked);
             }
 
-            Ok(if result.is_success() { 0 } else { 1 })
+            Ok(if executed.result.is_success() { 0 } else { 1 })
         }
         Commands::Test {
             collection,
             env,
             json,
         } => {
-            let proj = store.load_project()?;
-            let (ctx, secrets) = build_variable_context(
-                &store,
-                env.as_deref().or(proj.default_environment.as_deref()),
-            )?;
+            let proj = svc.store().load_project()?;
+            let selected_env = env.as_deref().or(proj.default_environment.as_deref());
+            let strict_env = env.is_some();
+
+            // Validate environment up front if explicitly passed.
+            let _ = svc.build_variable_context(selected_env, strict_env)?;
+
             let cols = match collection {
-                Some(id) => vec![store.load_collection(&id)?],
-                None => store.list_collections()?,
+                Some(id) => vec![svc.store().load_collection(&id)?],
+                None => svc.store().list_collections()?,
             };
 
             let client = HttpClient::new();
-            let history = HistoryStore::open(&store.history_db_path()).ok();
-            let s_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-
             let mut results = Vec::new();
             let mut failed = 0usize;
 
             for col in cols {
                 for req in col.requests {
-                    let resolved = ctx.resolve_request(&req)?;
-                    let mut res = client
-                        .execute(&resolved, proj.timeout_ms, CancellationToken::new())
-                        .await;
-                    res.assertions = evaluate_assertions(&req.tests, res.response.as_ref());
-                    if let Some(h) = &history {
-                        let _ = h.record(&res, &s_refs);
-                    }
+                    let res = match svc
+                        .execute_request(
+                            &client,
+                            &req,
+                            ExecuteOptions {
+                                env_name: selected_env,
+                                strict_env,
+                                default_timeout_ms: proj.timeout_ms,
+                                record_history: true,
+                            },
+                            CancellationToken::new(),
+                        )
+                        .await
+                    {
+                        Ok(executed) => executed.masked(),
+                        Err(err) => WorkspaceService::resolution_error_result(&req, &err),
+                    };
+
                     if !res.is_success() {
                         failed += 1;
                     }
@@ -252,28 +273,33 @@ pub async fn run() -> Result<i32> {
         }
         Commands::Import { kind } => match kind {
             ImportKind::Openapi { file, collection } => {
-                if !store.is_initialized() {
+                if !svc.store().is_initialized() {
                     let name = root
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("xmres-project");
-                    store.init_project(name)?;
+                    svc.store().init_project(name)?;
                 }
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("failed reading {}", file.display()))?;
                 let col = openapi::import_openapi(&raw, &collection)?;
                 let count = col.requests.len();
-                store.save_collection(&col)?;
+                svc.store().save_collection(&col)?;
                 println!("Imported {count} requests into collection `{}`", col.id);
                 Ok(0)
             }
         },
         Commands::History { search, limit } => {
-            let history = HistoryStore::open(&store.history_db_path())?;
-            let entries = match search {
-                Some(q) => history.search(&q, limit)?,
-                None => history.list_recent(limit)?,
-            };
+            let db_path = svc.store().history_db_path();
+            let entries = tokio::task::spawn_blocking(move || {
+                let history = HistoryStore::open(&db_path)?;
+                match search {
+                    Some(q) => history.search(&q, limit),
+                    None => history.list_recent(limit),
+                }
+            })
+            .await??;
+
             for e in entries {
                 let status = e
                     .status
@@ -295,25 +321,75 @@ pub async fn run() -> Result<i32> {
                 env,
                 key,
                 value,
+                stdin,
                 keyring,
             } => {
-                let secret_store = CompositeSecretStore::new(store.xmres_dir());
+                let secret_value = read_secret_value(value, stdin, &key)?;
                 if keyring {
-                    secret_store.set_keyring(&env, &key, &value)?;
+                    svc.secrets().set_keyring(&env, &key, &secret_value)?;
                     println!("Stored secret `{key}` for env `{env}` in OS keyring");
                 } else {
-                    secret_store.set_local(&env, &key, &value)?;
+                    svc.secrets().set_local(&env, &key, &secret_value)?;
                     println!("Stored secret `{key}` for env `{env}` in .xmres/.secrets.local");
                 }
                 Ok(0)
             }
         },
-        Commands::Env { action } => handle_env_command(&store, action),
+        Commands::Env { action } => handle_env_command(&svc, action),
     }
 }
 
-fn handle_env_command(store: &ProjectStore, action: EnvAction) -> Result<i32> {
-    let secret_store = CompositeSecretStore::new(store.xmres_dir());
+fn read_secret_value(value: Option<String>, force_stdin: bool, key: &str) -> Result<String> {
+    if !force_stdin
+        && let Some(v) = value
+    {
+        return Ok(v);
+    }
+
+    if !force_stdin && io::stdin().is_terminal() {
+        eprint!("Enter secret value for `{key}`: ");
+        let _ = io::stderr().flush();
+        let line = read_hidden_line()?;
+        eprintln!();
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("secret value cannot be empty");
+        }
+        return Ok(trimmed);
+    }
+
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("secret value from stdin cannot be empty");
+    }
+    Ok(trimmed)
+}
+
+#[cfg(unix)]
+fn read_hidden_line() -> Result<String> {
+    let _ = std::process::Command::new("stty")
+        .arg("-echo")
+        .status();
+    let mut line = String::new();
+    let read_res = io::stdin().read_line(&mut line);
+    let _ = std::process::Command::new("stty")
+        .arg("echo")
+        .status();
+    read_res?;
+    Ok(line)
+}
+
+#[cfg(not(unix))]
+fn read_hidden_line() -> Result<String> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+fn handle_env_command(svc: &WorkspaceService, action: EnvAction) -> Result<i32> {
+    let store = svc.store();
     match action {
         EnvAction::List { json } => {
             let envs = store.list_environments()?;
@@ -383,14 +459,12 @@ fn handle_env_command(store: &ProjectStore, action: EnvAction) -> Result<i32> {
             Ok(0)
         }
         EnvAction::Rename { old_name, new_name } => {
-            let renamed = store.rename_environment(&old_name, &new_name)?;
-            secret_store.rename_env(&old_name, &renamed.name)?;
+            let renamed = svc.rename_environment(&old_name, &new_name)?;
             println!("Renamed environment `{old_name}` -> `{}`", renamed.name);
             Ok(0)
         }
         EnvAction::Delete { name } => {
-            store.delete_environment(&name)?;
-            secret_store.delete_env(&name)?;
+            svc.delete_environment(&name)?;
             println!("Deleted environment `{name}`");
             Ok(0)
         }
@@ -418,52 +492,24 @@ fn handle_env_command(store: &ProjectStore, action: EnvAction) -> Result<i32> {
     }
 }
 
-fn find_request(store: &ProjectStore, target: &str) -> Result<RequestSpec> {
-    let cols = store.list_collections()?;
-    for col in cols {
-        for req in col.requests {
-            if req.id == target || format!("{}.{}", col.id, req.id) == target {
-                return Ok(req);
-            }
-        }
-    }
-    anyhow::bail!("request `{target}` not found in any collection")
-}
-
-fn build_variable_context(
-    store: &ProjectStore,
-    env_name: Option<&str>,
-) -> Result<(VariableContext, Vec<String>)> {
-    let mut ctx = VariableContext::new();
-    let mut resolved_secrets = Vec::new();
-    let secret_store = CompositeSecretStore::new(store.xmres_dir());
-
-    if let Some(name) = env_name
-        && let Ok(env) = store.load_environment(name)
-    {
-        ctx.extend(env.variables);
-        for (k, sref) in &env.secrets {
-            if let Ok(Some(val)) = secret_store.resolve(&env.name, k, sref) {
-                resolved_secrets.push(val.clone());
-                ctx.insert(k.clone(), val);
-            }
-        }
-    }
-
-    Ok((ctx, resolved_secrets))
-}
-
 fn print_execution_summary(res: &ExecutionResult) {
     match &res.response {
         Some(resp) => {
+            let ttfb = resp
+                .ttfb_ms
+                .map(|t| format!(" (TTFB {t}ms)"))
+                .unwrap_or_default();
+            let trunc = if resp.truncated { " [truncated]" } else { "" };
             println!(
-                "{} {} -> {} {} ({}ms, {}B)",
+                "{} {} -> {} {} ({}ms{}, {}{})",
                 res.method,
                 res.resolved_url,
                 resp.status,
                 resp.status_text,
                 res.duration_ms,
-                resp.size_bytes
+                ttfb,
+                format_bytes(resp.size_bytes),
+                trunc,
             );
         }
         None => {
@@ -476,8 +522,8 @@ fn print_execution_summary(res: &ExecutionResult) {
         }
     }
     for a in &res.assertions {
-        let tag = if a.passed { "PASS" } else { "FAIL" };
-        println!("  [{tag}] {} ({})", a.expression, a.message);
+        let mark = if a.passed { "✓ PASS" } else { "✗ FAIL" };
+        println!("  [{mark}] {} ({})", a.expression, a.message);
     }
 }
 
@@ -498,7 +544,39 @@ mod tests {
             }
         ));
 
-        let env_cli = Cli::try_parse_from(["xmres", "env", "set", "local", "base_url", "http://x"]).unwrap();
+        let req_cli = Cli::try_parse_from([
+            "xmres",
+            "request",
+            "users.list",
+            "--curl",
+            "--show-secrets",
+        ])
+        .unwrap();
+        assert!(matches!(
+            req_cli.command,
+            Commands::Request {
+                curl: true,
+                show_secrets: true,
+                ..
+            }
+        ));
+
+        let secret_cli =
+            Cli::try_parse_from(["xmres", "secret", "set", "local", "api_key", "--stdin"])
+                .unwrap();
+        assert!(matches!(
+            secret_cli.command,
+            Commands::Secret {
+                action: SecretAction::Set {
+                    value: None,
+                    stdin: true,
+                    ..
+                }
+            }
+        ));
+
+        let env_cli =
+            Cli::try_parse_from(["xmres", "env", "set", "local", "base_url", "http://x"]).unwrap();
         assert!(matches!(
             env_cli.command,
             Commands::Env {

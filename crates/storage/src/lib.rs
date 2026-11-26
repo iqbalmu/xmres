@@ -1,3 +1,4 @@
+pub mod fs_util;
 pub mod history;
 pub mod recent;
 pub mod session;
@@ -7,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use xmres_core::{Collection, Environment, ProjectConfig};
+
+use crate::fs_util::atomic_write;
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
@@ -87,9 +90,10 @@ impl ProjectStore {
         // Ensure sensitive/ephemeral files inside .xmres/ are ignored by Git.
         let gitignore_path = base.join(".gitignore");
         if !gitignore_path.exists() {
-            fs::write(
+            atomic_write(
                 &gitignore_path,
-                ".secrets.local\nhistory.db\nhistory.db-*\nhistory/\n",
+                b".secrets.local\nhistory.db\nhistory.db-*\nhistory/\n",
+                false,
             )?;
         }
 
@@ -123,9 +127,8 @@ impl ProjectStore {
     }
 
     pub fn save_project(&self, cfg: &ProjectConfig) -> Result<()> {
-        fs::create_dir_all(self.xmres_dir())?;
         let raw = serde_yaml_ng::to_string(cfg)?;
-        fs::write(self.project_file(), raw)?;
+        atomic_write(&self.project_file(), raw.as_bytes(), false)?;
         Ok(())
     }
 
@@ -147,37 +150,42 @@ impl ProjectStore {
     }
 
     pub fn load_environment(&self, name: &str) -> Result<Environment> {
-        let path = self.environments_dir().join(format!("{name}.yaml"));
-        if !path.exists() {
-            return Err(StorageError::NotFound(format!("environment `{name}`")));
-        }
+        let trimmed = name.trim();
+        validate_safe_name(trimmed, "environment")?;
+        let path = self
+            .environment_file_path(trimmed)
+            .ok_or_else(|| StorageError::NotFound(format!("environment `{trimmed}`")))?;
         let raw = fs::read_to_string(path)?;
         Ok(serde_yaml_ng::from_str(&raw)?)
     }
 
     pub fn save_environment(&self, env: &Environment) -> Result<()> {
-        validate_env_name(&env.name)?;
-        fs::create_dir_all(self.environments_dir())?;
-        let path = self.environments_dir().join(format!("{}.yaml", env.name));
-        fs::write(path, serde_yaml_ng::to_string(env)?)?;
+        let trimmed = env.name.trim();
+        validate_safe_name(trimmed, "environment")?;
+        let mut clean = env.clone();
+        clean.name = trimmed.to_string();
+        let path = self.environments_dir().join(format!("{trimmed}.yaml"));
+        atomic_write(&path, serde_yaml_ng::to_string(&clean)?.as_bytes(), false)?;
         Ok(())
     }
 
     /// Deletes an environment YAML file, refusing to delete the last remaining environment.
     pub fn delete_environment(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        validate_safe_name(trimmed, "environment")?;
         let envs = self.list_environments()?;
         if envs.len() <= 1 {
             return Err(StorageError::InvalidOperation(
                 "cannot delete the last remaining environment".into(),
             ));
         }
-        let path = self.environment_file_path(name).ok_or_else(|| {
-            StorageError::NotFound(format!("environment `{name}`"))
-        })?;
+        let path = self
+            .environment_file_path(trimmed)
+            .ok_or_else(|| StorageError::NotFound(format!("environment `{trimmed}`")))?;
         fs::remove_file(path)?;
 
         if let Ok(mut cfg) = self.load_project()
-            && cfg.default_environment.as_deref() == Some(name)
+            && cfg.default_environment.as_deref() == Some(trimmed)
         {
             let remaining = self.list_environments()?;
             cfg.default_environment = remaining.into_iter().next().map(|e| e.name);
@@ -188,8 +196,10 @@ impl ProjectStore {
 
     /// Renames an environment file and updates `default_environment` in `project.yaml` if needed.
     pub fn rename_environment(&self, old_name: &str, new_name: &str) -> Result<Environment> {
+        let old_name = old_name.trim();
         let new_name = new_name.trim();
-        validate_env_name(new_name)?;
+        validate_safe_name(old_name, "environment")?;
+        validate_safe_name(new_name, "environment")?;
         if old_name == new_name {
             return self.load_environment(old_name);
         }
@@ -198,9 +208,9 @@ impl ProjectStore {
                 "environment `{new_name}` already exists"
             )));
         }
-        let old_path = self.environment_file_path(old_name).ok_or_else(|| {
-            StorageError::NotFound(format!("environment `{old_name}`"))
-        })?;
+        let old_path = self
+            .environment_file_path(old_name)
+            .ok_or_else(|| StorageError::NotFound(format!("environment `{old_name}`")))?;
         let raw = fs::read_to_string(&old_path)?;
         let mut env: Environment = serde_yaml_ng::from_str(&raw)?;
         env.name = new_name.to_string();
@@ -220,11 +230,13 @@ impl ProjectStore {
 
     /// Sets `default_environment` in `project.yaml` after verifying the environment exists.
     pub fn set_default_environment(&self, name: &str) -> Result<ProjectConfig> {
-        if self.environment_file_path(name).is_none() {
-            return Err(StorageError::NotFound(format!("environment `{name}`")));
+        let trimmed = name.trim();
+        validate_safe_name(trimmed, "environment")?;
+        if self.environment_file_path(trimmed).is_none() {
+            return Err(StorageError::NotFound(format!("environment `{trimmed}`")));
         }
         let mut cfg = self.load_project()?;
-        cfg.default_environment = Some(name.to_string());
+        cfg.default_environment = Some(trimmed.to_string());
         self.save_project(&cfg)?;
         Ok(cfg)
     }
@@ -259,32 +271,43 @@ impl ProjectStore {
     }
 
     pub fn load_collection(&self, id: &str) -> Result<Collection> {
-        let path = self.collections_dir().join(format!("{id}.yaml"));
-        if !path.exists() {
-            return Err(StorageError::NotFound(format!("collection `{id}`")));
-        }
+        let trimmed = id.trim();
+        validate_safe_name(trimmed, "collection")?;
+        let yaml = self.collections_dir().join(format!("{trimmed}.yaml"));
+        let yml = self.collections_dir().join(format!("{trimmed}.yml"));
+        let path = if yaml.exists() {
+            yaml
+        } else if yml.exists() {
+            yml
+        } else {
+            return Err(StorageError::NotFound(format!("collection `{trimmed}`")));
+        };
         let raw = fs::read_to_string(path)?;
         Ok(serde_yaml_ng::from_str(&raw)?)
     }
 
     pub fn save_collection(&self, col: &Collection) -> Result<()> {
-        fs::create_dir_all(self.collections_dir())?;
-        let path = self.collections_dir().join(format!("{}.yaml", col.id));
-        fs::write(path, serde_yaml_ng::to_string(col)?)?;
+        let trimmed = col.id.trim();
+        validate_safe_name(trimmed, "collection")?;
+        let mut clean = col.clone();
+        clean.id = trimmed.to_string();
+        let path = self.collections_dir().join(format!("{trimmed}.yaml"));
+        atomic_write(&path, serde_yaml_ng::to_string(&clean)?.as_bytes(), false)?;
         Ok(())
     }
 }
 
-fn validate_env_name(name: &str) -> Result<()> {
+pub fn validate_safe_name(name: &str, kind: &str) -> Result<()> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
         || trimmed == "."
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
     {
         return Err(StorageError::InvalidOperation(format!(
-            "invalid environment name `{name}`"
+            "invalid {kind} name `{name}`"
         )));
     }
     Ok(())
@@ -339,12 +362,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_path_traversal_in_collection_and_env_names() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        store.init_project("demo").unwrap();
+
+        let bad_col = Collection {
+            id: "../../escape".into(),
+            name: "Evil".into(),
+            description: None,
+            requests: vec![],
+        };
+        assert!(matches!(
+            store.save_collection(&bad_col),
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert!(matches!(
+            store.load_collection("../project"),
+            Err(StorageError::InvalidOperation(_))
+        ));
+        assert!(matches!(
+            store.load_environment("../../etc/passwd"),
+            Err(StorageError::InvalidOperation(_))
+        ));
+    }
+
+    #[test]
     fn manages_environments_rename_default_and_delete_guard() {
         let dir = tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
         store.init_project("demo").unwrap();
 
-        // Cannot delete the last remaining environment.
         let err = store.delete_environment("local").unwrap_err();
         assert!(matches!(err, StorageError::InvalidOperation(_)));
 

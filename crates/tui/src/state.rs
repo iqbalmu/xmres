@@ -1,13 +1,21 @@
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use ratatui::layout::Rect;
+use ratatui::text::Line;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use xmres_core::{
-    ApiKeyLocation, AuthConfig, Collection, Environment, ExecutionResult, KeyValue, ProjectConfig,
-    RequestBody, RequestSpec, SecretSource,
+    ApiKeyLocation, AuthConfig, Collection, Environment, ExecutionResult, HttpMethod, KeyValue,
+    ProjectConfig, RequestBody, RequestSpec, SecretSource,
 };
+use xmres_storage::history::HistoryEntry;
 use xmres_storage::recent::RecentProject;
 
 use crate::text_edit::TextBuffer;
+use crate::theme::{Theme, ThemeKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -62,7 +70,7 @@ impl RequestTab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResponseTab {
     Body,
     Headers,
@@ -102,6 +110,52 @@ impl ResponseTab {
 pub enum RequestField {
     Url,
     TabContent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BodyKind {
+    #[default]
+    None,
+    Json,
+    FormUrlEncoded,
+    Raw,
+}
+
+impl BodyKind {
+    pub const ALL: [BodyKind; 4] = [
+        BodyKind::None,
+        BodyKind::Json,
+        BodyKind::FormUrlEncoded,
+        BodyKind::Raw,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            BodyKind::None => "None",
+            BodyKind::Json => "JSON",
+            BodyKind::FormUrlEncoded => "Form",
+            BodyKind::Raw => "Raw",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn editor_extension(self) -> &'static str {
+        match self {
+            BodyKind::Json => "json",
+            BodyKind::FormUrlEncoded => "txt",
+            BodyKind::Raw => "txt",
+            BodyKind::None => "txt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +304,7 @@ pub struct KvTableState {
     pub selected_row: usize,
     pub selected_col: usize, // 0 = key, 1 = value
     pub edit_buf: TextBuffer,
+    pub scroll_offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,27 +319,72 @@ pub struct LayoutMap {
     pub right_area: Rect,
     pub project_tab_rects: Vec<(usize, Rect)>,
     pub new_tab_btn: Rect,
+    pub history_btn: Rect,
+    pub theme_btn: Rect,
     pub env_btn: Rect,
     pub open_btn: Rect,
     pub help_btn: Rect,
     pub collections_pane: Rect,
-    pub collection_items_top_y: u16,
+    pub collection_list_area: Rect,
     pub request_pane: Rect,
     pub method_btn: Rect,
     pub url_box: Rect,
     pub send_btn: Rect,
     pub req_tab_rects: Vec<(RequestTab, Rect)>,
     pub req_content: Rect,
+    pub body_type_rects: Vec<(BodyKind, Rect)>,
+    pub body_editor_area: Rect,
+    pub kv_rows_top_y: u16,
+    pub auth_kind_rects: Vec<(AuthKind, Rect)>,
+    pub auth_fields_top_y: u16,
+    pub tests_rows_top_y: u16,
     pub response_pane: Rect,
     pub resp_tab_rects: Vec<(ResponseTab, Rect)>,
+    pub copy_btn: Rect,
+
+    // Modal hit areas for mouse interaction inside dialogs.
+    pub modal_outer: Rect,
+    pub modal_input: Rect,
+    pub modal_left: Rect,
+    pub modal_right: Rect,
+    pub modal_left_scroll: usize,
+    pub modal_right_scroll: usize,
+}
+
+/// Lightweight row projection for the collapsible Collections tree (no `RequestSpec` cloning).
+#[derive(Debug, Clone)]
+pub enum CollectionTreeRow {
+    GroupHeader {
+        collection_idx: usize,
+        id: String,
+        name: String,
+        count: usize,
+        collapsed: bool,
+    },
+    RequestItem {
+        collection_idx: usize,
+        request_idx: usize,
+        method: HttpMethod,
+        name: String,
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseCacheKey {
+    pub result_id: Option<Uuid>,
+    pub response_tab: ResponseTab,
+    pub theme_kind: ThemeKind,
+    pub search_query: String,
+    pub curl_fingerprint: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct CollectionEntry {
-    pub collection_idx: usize,
-    pub request_idx: usize,
-    pub collection_name: String,
-    pub request: RequestSpec,
+pub struct CachedResponseView {
+    pub key: ResponseCacheKey,
+    pub plain_text: String,
+    pub styled_lines: Vec<Line<'static>>,
+    pub match_lines: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +399,11 @@ pub enum PaletteAction {
     DeleteRequest,
     ManageEnvironments,
     CycleEnvironment,
+    OpenHistory,
+    CopyResponseOrCurl,
+    FormatJsonBody,
+    FilterCollections,
+    CycleTheme,
     OpenExternalEditor,
     ShowCurl,
     ShowHelp,
@@ -306,7 +411,7 @@ pub enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 14] = [
+    pub const ALL: [(PaletteAction, &'static str); 19] = [
         (PaletteAction::OpenProject, "Open / Init Project (o)"),
         (
             PaletteAction::ToggleSidebar,
@@ -323,9 +428,23 @@ impl PaletteAction {
         (PaletteAction::DeleteRequest, "Delete Selected Request (d)"),
         (PaletteAction::ManageEnvironments, "Manage Environments (E)"),
         (PaletteAction::CycleEnvironment, "Cycle Environment"),
+        (PaletteAction::OpenHistory, "Open Execution History (H)"),
+        (
+            PaletteAction::CopyResponseOrCurl,
+            "Copy Response / cURL to Clipboard (y)",
+        ),
+        (
+            PaletteAction::FormatJsonBody,
+            "Format JSON Request Body (Ctrl+F)",
+        ),
+        (
+            PaletteAction::FilterCollections,
+            "Filter Collections Sidebar (/ in Collections)",
+        ),
+        (PaletteAction::CycleTheme, "Cycle Theme Dark/Light/ANSI (T)"),
         (
             PaletteAction::OpenExternalEditor,
-            "Edit Body in $EDITOR (e)",
+            "Edit Body / Response in $EDITOR (e)",
         ),
         (PaletteAction::ShowCurl, "View cURL Command (c)"),
         (PaletteAction::ShowHelp, "Show Keybindings Help (?)"),
@@ -480,6 +599,16 @@ pub enum EnvManagerSubModal {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingAction {
+    Quit,
+    SwitchRequest {
+        collection_idx: usize,
+        request_idx: usize,
+    },
+    CloseTab,
+}
+
+#[derive(Debug, Clone)]
 pub enum ModalState {
     None,
     EnvManager {
@@ -506,101 +635,83 @@ pub enum ModalState {
         name: TextBuffer,
         collection: TextBuffer,
         active_field: usize,
-        editing: bool,
     },
     RenameRequest {
         collection_idx: usize,
         request_idx: usize,
         name: TextBuffer,
-        editing: bool,
     },
     ConfirmDelete {
         collection_idx: usize,
         request_idx: usize,
         label: String,
     },
-    Help,
+    ConfirmUnsaved {
+        action: PendingAction,
+        request_name: String,
+    },
+    History {
+        entries: Vec<HistoryEntry>,
+        selected: usize,
+        search: TextBuffer,
+        searching: bool,
+        detail_scroll: u16,
+    },
+    Help {
+        scroll: u16,
+    },
 }
 
-#[derive(Debug, Clone)]
-pub struct ProjectTabSnapshot {
+/// Single source of truth for one open project workspace (or Scratchpad).
+#[derive(Debug)]
+pub struct WorkspaceTab {
     pub root: PathBuf,
     pub project: ProjectConfig,
     pub environments: Vec<Environment>,
     pub active_env_idx: usize,
     pub collections: Vec<Collection>,
-    pub selected_entry_idx: usize,
+    pub collapsed_collections: HashSet<String>,
+    pub collection_filter: TextBuffer,
+    pub collection_filter_active: bool,
+    pub selected_tree_idx: usize,
+    pub collections_scroll_offset: usize,
     pub current_collection_idx: Option<usize>,
     pub current_request: RequestSpec,
+    pub saved_snapshot: RequestSpec,
     pub url_buf: TextBuffer,
+    pub body_kind: BodyKind,
+    pub raw_content_type: String,
+    pub body_buf: TextBuffer,
+    pub body_scroll: u16,
+    pub kv_state: KvTableState,
+    pub auth_form: AuthFormState,
+    pub auth_reveal_secret: bool,
+    pub tests_selected: usize,
+    pub tests_edit_buf: TextBuffer,
     pub request_tab: RequestTab,
     pub response_tab: ResponseTab,
     pub active_field: RequestField,
-    pub body_buf: TextBuffer,
-    pub kv_state: KvTableState,
-    pub auth_form: AuthFormState,
-    pub tests_selected: usize,
-    pub tests_edit_buf: TextBuffer,
     pub last_result: Option<ExecutionResult>,
+    pub last_secrets: Vec<String>,
     pub response_scroll: u16,
-    pub is_loading: bool,
-}
-
-#[derive(Debug)]
-pub struct AppState {
-    pub tabs: Vec<ProjectTabSnapshot>,
-    pub active_tab_idx: usize,
-    pub project_root: PathBuf,
-    pub project: ProjectConfig,
-    pub project_loaded: bool,
-    pub environments: Vec<Environment>,
-    pub active_env_idx: usize,
-    pub collections: Vec<Collection>,
-    pub show_sidebar: bool,
-    pub selected_entry_idx: usize,
-    pub current_collection_idx: Option<usize>,
-    pub current_request: RequestSpec,
-    pub url_buf: TextBuffer,
-    pub focus: FocusPane,
-    pub mode: InputMode,
-    pub modal: ModalState,
-    pub request_tab: RequestTab,
-    pub response_tab: ResponseTab,
-    pub active_field: RequestField,
-    pub body_buf: TextBuffer,
-    pub kv_state: KvTableState,
-    pub auth_form: AuthFormState,
-    pub tests_selected: usize,
-    pub tests_edit_buf: TextBuffer,
-    pub last_result: Option<ExecutionResult>,
-    pub response_scroll: u16,
-    pub is_loading: bool,
-    pub status_message: String,
-    pub palette_query: String,
-    pub palette_selected: usize,
-    pub var_ac_selected: usize,
-    pub var_ac_dismissed: bool,
-    pub sidebar_pct: u16,
-    pub request_pct: u16,
-    pub resize_drag: Option<ResizeDrag>,
-    pub zoomed_pane: Option<FocusPane>,
-    pub response_wrap: bool,
     pub response_hscroll: u16,
+    pub response_wrap: bool,
     pub response_search_active: bool,
     pub response_search_buf: TextBuffer,
     pub response_search_query: String,
     pub response_search_match_idx: usize,
-    pub layout: LayoutMap,
-    pub pending_save_request: Option<RequestSpec>,
-    pub should_quit: bool,
+    pub is_loading: bool,
+    pub loading_started: Option<Instant>,
+    pub cancel_token: Option<CancellationToken>,
+    pub response_cache: Option<CachedResponseView>,
 }
 
-impl AppState {
+impl WorkspaceTab {
     pub fn new(
+        root: PathBuf,
         project: ProjectConfig,
         environments: Vec<Environment>,
         collections: Vec<Collection>,
-        project_loaded: bool,
     ) -> Self {
         let active_env_idx = project
             .default_environment
@@ -621,119 +732,411 @@ impl AppState {
                 ..Default::default()
             });
 
-        let mut state = Self {
-            tabs: Vec::new(),
-            active_tab_idx: 0,
-            project_root: PathBuf::new(),
+        // Select first request row (index 1 under first group header when collections exist).
+        let selected_tree_idx = if initial_col_idx.is_some() { 1 } else { 0 };
+
+        let mut tab = Self {
+            root,
             project,
-            project_loaded,
             environments,
             active_env_idx,
             collections,
-            show_sidebar: true,
-            selected_entry_idx: 0,
+            collapsed_collections: HashSet::new(),
+            collection_filter: TextBuffer::default(),
+            collection_filter_active: false,
+            selected_tree_idx,
+            collections_scroll_offset: 0,
             current_collection_idx: initial_col_idx,
+            saved_snapshot: initial_req.clone(),
             url_buf: TextBuffer::from_text(&initial_req.url),
             current_request: initial_req,
-            focus: FocusPane::Request,
-            mode: InputMode::Normal,
-            modal: ModalState::None,
+            body_kind: BodyKind::None,
+            raw_content_type: "text/plain".to_string(),
+            body_buf: TextBuffer::default(),
+            body_scroll: 0,
+            kv_state: KvTableState::default(),
+            auth_form: AuthFormState::default(),
+            auth_reveal_secret: false,
+            tests_selected: 0,
+            tests_edit_buf: TextBuffer::default(),
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             active_field: RequestField::Url,
-            body_buf: TextBuffer::default(),
-            kv_state: KvTableState::default(),
-            auth_form: AuthFormState::default(),
-            tests_selected: 0,
-            tests_edit_buf: TextBuffer::default(),
             last_result: None,
+            last_secrets: Vec::new(),
             response_scroll: 0,
-            is_loading: false,
-            status_message: String::new(),
-            palette_query: String::new(),
-            palette_selected: 0,
-            var_ac_selected: 0,
-            var_ac_dismissed: false,
-            sidebar_pct: 25,
-            request_pct: 46,
-            resize_drag: None,
-            zoomed_pane: None,
-            response_wrap: true,
             response_hscroll: 0,
+            response_wrap: true,
             response_search_active: false,
             response_search_buf: TextBuffer::default(),
             response_search_query: String::new(),
             response_search_match_idx: 0,
+            is_loading: false,
+            loading_started: None,
+            cancel_token: None,
+            response_cache: None,
+        };
+        tab.sync_forms_from_request();
+        tab
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current_request != self.saved_snapshot
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_snapshot = self.current_request.clone();
+    }
+
+    pub fn active_environment(&self) -> Option<&Environment> {
+        self.environments.get(self.active_env_idx)
+    }
+
+    pub fn cycle_environment(&mut self) -> Option<String> {
+        if self.environments.is_empty() {
+            return None;
+        }
+        self.active_env_idx = (self.active_env_idx + 1) % self.environments.len();
+        Some(self.environments[self.active_env_idx].name.clone())
+    }
+
+    pub fn total_request_count(&self) -> usize {
+        self.collections.iter().map(|c| c.requests.len()).sum()
+    }
+
+    /// Builds the visible collapsible collection tree (filtered if `collection_filter` is non-empty).
+    pub fn collection_tree_rows(&self) -> Vec<CollectionTreeRow> {
+        let needle = self.collection_filter.as_str().trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+
+        for (c_idx, col) in self.collections.iter().enumerate() {
+            let matching_reqs: Vec<(usize, &RequestSpec)> = col
+                .requests
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    if needle.is_empty() {
+                        true
+                    } else {
+                        r.name.to_ascii_lowercase().contains(&needle)
+                            || r.url.to_ascii_lowercase().contains(&needle)
+                            || r.method.as_str().to_ascii_lowercase().contains(&needle)
+                            || col.name.to_ascii_lowercase().contains(&needle)
+                    }
+                })
+                .collect();
+
+            if !needle.is_empty() && matching_reqs.is_empty() {
+                continue;
+            }
+
+            let collapsed = needle.is_empty() && self.collapsed_collections.contains(&col.id);
+            rows.push(CollectionTreeRow::GroupHeader {
+                collection_idx: c_idx,
+                id: col.id.clone(),
+                name: col.name.clone(),
+                count: matching_reqs.len(),
+                collapsed,
+            });
+
+            if !collapsed {
+                for (r_idx, req) in matching_reqs {
+                    rows.push(CollectionTreeRow::RequestItem {
+                        collection_idx: c_idx,
+                        request_idx: r_idx,
+                        method: req.method,
+                        name: req.name.clone(),
+                        id: req.id.clone(),
+                    });
+                }
+            }
+        }
+
+        rows
+    }
+
+    pub fn load_request_at(&mut self, collection_idx: usize, request_idx: usize) -> Option<String> {
+        let req = self
+            .collections
+            .get(collection_idx)
+            .and_then(|c| c.requests.get(request_idx))?
+            .clone();
+        let name = req.name.clone();
+        self.current_collection_idx = Some(collection_idx);
+        self.current_request = req.clone();
+        self.saved_snapshot = req;
+        self.sync_forms_from_request();
+        self.response_cache = None;
+        Some(name)
+    }
+
+    pub fn select_request_by_id(&mut self, req_id: &str) {
+        let rows = self.collection_tree_rows();
+        for (idx, row) in rows.iter().enumerate() {
+            if let CollectionTreeRow::RequestItem {
+                collection_idx,
+                request_idx,
+                id,
+                ..
+            } = row
+                && id == req_id
+            {
+                self.selected_tree_idx = idx;
+                self.load_request_at(*collection_idx, *request_idx);
+                return;
+            }
+        }
+    }
+
+    pub fn sync_forms_from_request(&mut self) {
+        self.url_buf.set_text(&self.current_request.url);
+        match &self.current_request.body {
+            RequestBody::None => {
+                self.body_kind = BodyKind::None;
+                self.body_buf.set_text("");
+            }
+            RequestBody::Json(s) => {
+                self.body_kind = BodyKind::Json;
+                self.body_buf.set_text(s);
+            }
+            RequestBody::Raw {
+                content,
+                content_type,
+            } => {
+                self.body_kind = BodyKind::Raw;
+                self.raw_content_type = content_type
+                    .clone()
+                    .unwrap_or_else(|| "text/plain".to_string());
+                self.body_buf.set_text(content);
+            }
+            RequestBody::FormUrlEncoded(items) => {
+                self.body_kind = BodyKind::FormUrlEncoded;
+                let text = items
+                    .iter()
+                    .filter(|kv| kv.enabled)
+                    .map(|kv| format!("{}={}", kv.key, kv.value))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.body_buf.set_text(text);
+            }
+        }
+        self.body_scroll = 0;
+        self.auth_form = AuthFormState::from_config(&self.current_request.auth);
+        self.kv_state.selected_row = 0;
+        self.kv_state.scroll_offset = 0;
+        self.tests_selected = 0;
+    }
+
+    pub fn apply_forms_to_request(&mut self) {
+        self.current_request.url = self.url_buf.as_str().to_string();
+        let body_str = self.body_buf.as_str();
+        self.current_request.body = match self.body_kind {
+            BodyKind::None => {
+                if body_str.trim().is_empty() {
+                    RequestBody::None
+                } else {
+                    self.body_kind = BodyKind::Json;
+                    RequestBody::Json(body_str.to_string())
+                }
+            }
+            BodyKind::Json => RequestBody::Json(body_str.to_string()),
+            BodyKind::Raw => RequestBody::Raw {
+                content: body_str.to_string(),
+                content_type: Some(self.raw_content_type.clone()),
+            },
+            BodyKind::FormUrlEncoded => {
+                let items = body_str
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|line| {
+                        if let Some((k, v)) = line.split_once('=') {
+                            KeyValue::new(k.trim(), v.trim())
+                        } else {
+                            KeyValue::new(line.trim(), "")
+                        }
+                    })
+                    .collect();
+                RequestBody::FormUrlEncoded(items)
+            }
+        };
+        self.current_request.auth = self.auth_form.to_config();
+    }
+
+    pub fn active_kv_list(&self) -> &[KeyValue] {
+        match self.request_tab {
+            RequestTab::Headers => &self.current_request.headers,
+            RequestTab::Query => &self.current_request.query,
+            _ => &[],
+        }
+    }
+
+    pub fn active_kv_list_mut(&mut self) -> Option<&mut Vec<KeyValue>> {
+        match self.request_tab {
+            RequestTab::Headers => Some(&mut self.current_request.headers),
+            RequestTab::Query => Some(&mut self.current_request.query),
+            _ => None,
+        }
+    }
+
+    pub fn curl_fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.current_request.method.as_str().hash(&mut h);
+        self.current_request.url.hash(&mut h);
+        self.current_request.headers.len().hash(&mut h);
+        for kv in &self.current_request.headers {
+            kv.key.hash(&mut h);
+            kv.value.hash(&mut h);
+            kv.enabled.hash(&mut h);
+        }
+        for kv in &self.current_request.query {
+            kv.key.hash(&mut h);
+            kv.value.hash(&mut h);
+            kv.enabled.hash(&mut h);
+        }
+        format!("{:?}", self.current_request.auth).hash(&mut h);
+        format!("{:?}", self.current_request.body).hash(&mut h);
+        h.finish()
+    }
+
+    pub fn invalidate_response_cache(&mut self) {
+        self.response_cache = None;
+    }
+
+    pub fn cancel_in_flight(&mut self) -> bool {
+        if let Some(cancel) = self.cancel_token.take() {
+            cancel.cancel();
+            self.is_loading = false;
+            self.loading_started = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Top-level application state. `tabs` holds open projects; `scratchpad` is active when `tabs` is empty.
+#[derive(Debug)]
+pub struct AppState {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_tab_idx: usize,
+    pub scratchpad: WorkspaceTab,
+
+    pub theme_kind: ThemeKind,
+    pub show_sidebar: bool,
+    pub sidebar_pct: u16,
+    pub request_pct: u16,
+    pub focus: FocusPane,
+    pub mode: InputMode,
+    pub modal: ModalState,
+    pub zoomed_pane: Option<FocusPane>,
+    pub resize_drag: Option<ResizeDrag>,
+
+    pub status_message: String,
+    pub status_is_error: bool,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub var_ac_selected: usize,
+    pub var_ac_dismissed: bool,
+    pub layout: LayoutMap,
+    pub pending_save_request: Option<RequestSpec>,
+    pub should_quit: bool,
+    pub dirty_render: bool,
+    pub spinner_tick: usize,
+}
+
+impl AppState {
+    pub fn new(
+        project: ProjectConfig,
+        environments: Vec<Environment>,
+        collections: Vec<Collection>,
+        project_loaded: bool,
+    ) -> Self {
+        let initial_tab = WorkspaceTab::new(PathBuf::new(), project, environments, collections);
+        let (tabs, scratchpad) = if project_loaded {
+            (
+                vec![initial_tab],
+                WorkspaceTab::new(PathBuf::new(), ProjectConfig::default(), vec![], vec![]),
+            )
+        } else {
+            (Vec::new(), initial_tab)
+        };
+
+        Self {
+            tabs,
+            active_tab_idx: 0,
+            scratchpad,
+            theme_kind: ThemeKind::resolve_initial(None),
+            show_sidebar: true,
+            sidebar_pct: 25,
+            request_pct: 46,
+            focus: FocusPane::Request,
+            mode: InputMode::Normal,
+            modal: ModalState::None,
+            zoomed_pane: None,
+            resize_drag: None,
+            status_message: String::new(),
+            status_is_error: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            var_ac_selected: 0,
+            var_ac_dismissed: false,
             layout: LayoutMap::default(),
             pending_save_request: None,
             should_quit: false,
-        };
-        state.sync_forms_from_request();
-        state
+            dirty_render: true,
+            spinner_tick: 0,
+        }
     }
 
-    pub fn save_active_tab_snapshot(&mut self) {
-        if !self.project_loaded {
-            return;
-        }
-        let snap = ProjectTabSnapshot {
-            root: self.project_root.clone(),
-            project: self.project.clone(),
-            environments: self.environments.clone(),
-            active_env_idx: self.active_env_idx,
-            collections: self.collections.clone(),
-            selected_entry_idx: self.selected_entry_idx,
-            current_collection_idx: self.current_collection_idx,
-            current_request: self.current_request.clone(),
-            url_buf: self.url_buf.clone(),
-            request_tab: self.request_tab,
-            response_tab: self.response_tab,
-            active_field: self.active_field,
-            body_buf: self.body_buf.clone(),
-            kv_state: self.kv_state.clone(),
-            auth_form: self.auth_form.clone(),
-            tests_selected: self.tests_selected,
-            tests_edit_buf: self.tests_edit_buf.clone(),
-            last_result: self.last_result.clone(),
-            response_scroll: self.response_scroll,
-            is_loading: self.is_loading,
-        };
-        if let Some(slot) = self.tabs.get_mut(self.active_tab_idx) {
-            *slot = snap;
+    pub fn theme(&self) -> Theme {
+        self.theme_kind.theme()
+    }
+
+    pub fn project_loaded(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    pub fn tab(&self) -> &WorkspaceTab {
+        if self.tabs.is_empty() {
+            &self.scratchpad
         } else {
-            self.tabs.push(snap);
-            self.active_tab_idx = self.tabs.len() - 1;
+            let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+            &self.tabs[idx]
         }
     }
 
-    pub fn restore_tab(&mut self, idx: usize) {
-        let Some(snap) = self.tabs.get(idx).cloned() else {
-            return;
-        };
-        self.active_tab_idx = idx;
-        self.project_root = snap.root;
-        self.project = snap.project;
-        self.project_loaded = true;
-        self.environments = snap.environments;
-        self.active_env_idx = snap.active_env_idx;
-        self.collections = snap.collections;
-        self.selected_entry_idx = snap.selected_entry_idx;
-        self.current_collection_idx = snap.current_collection_idx;
-        self.current_request = snap.current_request;
-        self.url_buf = snap.url_buf;
-        self.request_tab = snap.request_tab;
-        self.response_tab = snap.response_tab;
-        self.active_field = snap.active_field;
-        self.body_buf = snap.body_buf;
-        self.kv_state = snap.kv_state;
-        self.auth_form = snap.auth_form;
-        self.tests_selected = snap.tests_selected;
-        self.tests_edit_buf = snap.tests_edit_buf;
-        self.last_result = snap.last_result;
-        self.response_scroll = snap.response_scroll;
-        self.is_loading = snap.is_loading;
-        self.mode = InputMode::Normal;
-        self.status_message = format!("Tab: {}", self.project.name);
+    pub fn tab_mut(&mut self) -> &mut WorkspaceTab {
+        if self.tabs.is_empty() {
+            &mut self.scratchpad
+        } else {
+            let idx = self.active_tab_idx.min(self.tabs.len() - 1);
+            self.active_tab_idx = idx;
+            &mut self.tabs[idx]
+        }
+    }
+
+    pub fn any_tab_loading(&self) -> bool {
+        self.scratchpad.is_loading || self.tabs.iter().any(|t| t.is_loading)
+    }
+
+    pub fn any_tab_dirty(&self) -> bool {
+        if self.tabs.is_empty() {
+            self.scratchpad.is_dirty()
+        } else {
+            self.tabs.iter().any(|t| t.is_dirty())
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = msg.into();
+        self.status_is_error = false;
+        self.dirty_render = true;
+    }
+
+    pub fn set_error_status(&mut self, msg: impl Into<String>) {
+        self.status_message = msg.into();
+        self.status_is_error = true;
+        self.dirty_render = true;
     }
 
     pub fn open_or_switch_project(
@@ -744,47 +1147,28 @@ impl AppState {
         collections: Vec<Collection>,
     ) {
         let canonical = std::fs::canonicalize(&root).unwrap_or(root);
-        if self.project_loaded {
-            self.save_active_tab_snapshot();
-        }
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.root == canonical) {
-            self.restore_tab(existing_idx);
+            self.active_tab_idx = existing_idx;
+            self.mode = InputMode::Normal;
+            let name = self.tabs[existing_idx].project.name.clone();
+            self.set_status(format!("Switched to `{name}`"));
             return;
         }
 
-        let fresh = Self::new(project, environments, collections, true);
-        let snap = ProjectTabSnapshot {
-            root: canonical,
-            project: fresh.project,
-            environments: fresh.environments,
-            active_env_idx: fresh.active_env_idx,
-            collections: fresh.collections,
-            selected_entry_idx: fresh.selected_entry_idx,
-            current_collection_idx: fresh.current_collection_idx,
-            current_request: fresh.current_request,
-            url_buf: fresh.url_buf,
-            request_tab: fresh.request_tab,
-            response_tab: fresh.response_tab,
-            active_field: fresh.active_field,
-            body_buf: fresh.body_buf,
-            kv_state: fresh.kv_state,
-            auth_form: fresh.auth_form,
-            tests_selected: fresh.tests_selected,
-            tests_edit_buf: fresh.tests_edit_buf,
-            last_result: None,
-            response_scroll: 0,
-            is_loading: false,
-        };
-        self.tabs.push(snap);
-        let new_idx = self.tabs.len() - 1;
-        self.restore_tab(new_idx);
-        self.status_message = format!("Opened `{}`", self.project.name);
+        let name = project.name.clone();
+        let tab = WorkspaceTab::new(canonical, project, environments, collections);
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+        self.mode = InputMode::Normal;
+        self.set_status(format!("Opened `{name}`"));
     }
 
     pub fn switch_project_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() && idx != self.active_tab_idx {
-            self.save_active_tab_snapshot();
-            self.restore_tab(idx);
+            self.active_tab_idx = idx;
+            self.mode = InputMode::Normal;
+            let name = self.tabs[idx].project.name.clone();
+            self.set_status(format!("Tab: {name}"));
         }
     }
 
@@ -804,16 +1188,17 @@ impl AppState {
 
     pub fn close_active_project_tab(&mut self) -> bool {
         if self.tabs.is_empty() {
-            self.project_loaded = false;
             return false;
         }
-        self.tabs.remove(self.active_tab_idx);
+        let mut removed = self.tabs.remove(self.active_tab_idx);
+        removed.cancel_in_flight();
         if self.tabs.is_empty() {
-            self.project_loaded = false;
+            self.active_tab_idx = 0;
             return false;
         }
-        let next_idx = self.active_tab_idx.min(self.tabs.len() - 1);
-        self.restore_tab(next_idx);
+        self.active_tab_idx = self.active_tab_idx.min(self.tabs.len() - 1);
+        let name = self.tabs[self.active_tab_idx].project.name.clone();
+        self.set_status(format!("Closed tab • Active: {name}"));
         true
     }
 
@@ -821,41 +1206,29 @@ impl AppState {
         self.modal = ModalState::None;
         self.show_sidebar = false;
         self.focus = FocusPane::Request;
-        self.active_field = RequestField::Url;
-        if self.url_buf.as_str() == "{{base_url}}" {
-            self.url_buf.clear();
-            self.current_request.url.clear();
+        let tab = self.tab_mut();
+        tab.active_field = RequestField::Url;
+        if tab.url_buf.as_str() == "{{base_url}}" {
+            tab.url_buf.set_text("");
+            tab.current_request.url.clear();
+            tab.saved_snapshot = tab.current_request.clone();
         }
-        self.status_message =
-            "Scratchpad mode (no project) — press 's' to save to a project".to_string();
-    }
-
-    pub fn reload_project(
-        &mut self,
-        project: ProjectConfig,
-        environments: Vec<Environment>,
-        collections: Vec<Collection>,
-    ) {
-        let root = self.project_root.clone();
-        self.open_or_switch_project(root, project, environments, collections);
-    }
-
-    pub fn active_environment(&self) -> Option<&Environment> {
-        self.environments.get(self.active_env_idx)
+        self.set_status("Scratchpad mode (no project) — press 's' to save to a project");
     }
 
     pub fn active_insert_buffer(&self) -> Option<&TextBuffer> {
         if self.mode != InputMode::Insert {
             return None;
         }
-        if self.active_field == RequestField::Url {
-            return Some(&self.url_buf);
+        let tab = self.tab();
+        if tab.active_field == RequestField::Url {
+            return Some(&tab.url_buf);
         }
-        match self.request_tab {
-            RequestTab::Body => Some(&self.body_buf),
-            RequestTab::Headers | RequestTab::Query => Some(&self.kv_state.edit_buf),
-            RequestTab::Auth => self.auth_form.active_buffer(),
-            RequestTab::Tests => Some(&self.tests_edit_buf),
+        match tab.request_tab {
+            RequestTab::Body => Some(&tab.body_buf),
+            RequestTab::Headers | RequestTab::Query => Some(&tab.kv_state.edit_buf),
+            RequestTab::Auth => tab.auth_form.active_buffer(),
+            RequestTab::Tests => Some(&tab.tests_edit_buf),
         }
     }
 
@@ -863,18 +1236,19 @@ impl AppState {
         if self.mode != InputMode::Insert {
             return None;
         }
-        if self.active_field == RequestField::Url {
-            return Some(&mut self.url_buf);
+        let tab = self.tab_mut();
+        if tab.active_field == RequestField::Url {
+            return Some(&mut tab.url_buf);
         }
-        match self.request_tab {
-            RequestTab::Body => Some(&mut self.body_buf),
-            RequestTab::Headers | RequestTab::Query => Some(&mut self.kv_state.edit_buf),
-            RequestTab::Auth => self.auth_form.active_buffer_mut(),
-            RequestTab::Tests => Some(&mut self.tests_edit_buf),
+        match tab.request_tab {
+            RequestTab::Body => Some(&mut tab.body_buf),
+            RequestTab::Headers | RequestTab::Query => Some(&mut tab.kv_state.edit_buf),
+            RequestTab::Auth => tab.auth_form.active_buffer_mut(),
+            RequestTab::Tests => Some(&mut tab.tests_edit_buf),
         }
     }
 
-    pub fn var_autocomplete_candidates(&self) -> Option<(String, Vec<(bool, String, String)>)> {
+    pub fn var_autocomplete_candidates(&self) -> Option<VarAutocompleteCandidates> {
         if self.mode != InputMode::Insert || self.var_ac_dismissed {
             return None;
         }
@@ -886,23 +1260,14 @@ impl AppState {
         if after.contains("}}") || after.contains('\n') {
             return None;
         }
-        let env = self.active_environment()?;
+        let env = self.tab().active_environment()?;
         let query = after.trim_start();
         let needle = query.strip_prefix("env.").unwrap_or(query).to_lowercase();
 
-        let mut items: Vec<(bool, String, String)> = env
-            .variables
-            .iter()
-            .filter(|(k, _)| needle.is_empty() || k.to_lowercase().contains(&needle))
-            .map(|(k, v)| (false, k.clone(), v.clone()))
-            .chain(
-                env.secrets
-                    .iter()
-                    .filter(|(k, _)| needle.is_empty() || k.to_lowercase().contains(&needle))
-                    .map(|(k, r)| (true, k.clone(), format!("•••• ({:?})", r.source))),
-            )
+        let items: Vec<(bool, String, String)> = sorted_env_entries(env)
+            .into_iter()
+            .filter(|(_, k, _)| needle.is_empty() || k.to_lowercase().contains(&needle))
             .collect();
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         if items.is_empty() {
             return None;
         }
@@ -925,9 +1290,7 @@ impl AppState {
             for _ in 0..prefix_chars {
                 buf.backspace();
             }
-            for c in insert_text.chars() {
-                buf.insert_char(c);
-            }
+            buf.insert_str(&insert_text, false);
             self.var_ac_selected = 0;
             self.var_ac_dismissed = false;
             true
@@ -937,10 +1300,11 @@ impl AppState {
     }
 
     pub fn open_env_manager(&mut self) {
-        let env_selected = if self.environments.is_empty() {
+        let env_len = self.tab().environments.len();
+        let env_selected = if env_len == 0 {
             0
         } else {
-            self.active_env_idx.min(self.environments.len() - 1)
+            self.tab().active_env_idx.min(env_len - 1)
         };
         self.modal = ModalState::EnvManager {
             env_selected,
@@ -951,82 +1315,25 @@ impl AppState {
         };
     }
 
-    pub fn cycle_environment(&mut self) {
-        if !self.environments.is_empty() {
-            self.active_env_idx = (self.active_env_idx + 1) % self.environments.len();
-            let name = self.environments[self.active_env_idx].name.clone();
-            self.status_message = format!("Env: {name}");
-        }
-    }
-
-    pub fn flattened_entries(&self) -> Vec<CollectionEntry> {
-        let mut out = Vec::new();
-        for (c_idx, col) in self.collections.iter().enumerate() {
-            for (r_idx, req) in col.requests.iter().enumerate() {
-                out.push(CollectionEntry {
-                    collection_idx: c_idx,
-                    request_idx: r_idx,
-                    collection_name: col.name.clone(),
-                    request: req.clone(),
-                });
-            }
-        }
-        out
-    }
-
-    pub fn load_selected_entry(&mut self) {
-        let entries = self.flattened_entries();
-        if let Some(entry) = entries.get(self.selected_entry_idx) {
-            self.current_collection_idx = Some(entry.collection_idx);
-            self.current_request = entry.request.clone();
-            self.sync_forms_from_request();
-            self.status_message = format!("Loaded `{}`", self.current_request.name);
-        }
-    }
-
-    pub fn sync_forms_from_request(&mut self) {
-        self.url_buf.set_text(&self.current_request.url);
-        let body_text = match &self.current_request.body {
-            RequestBody::None => String::new(),
-            RequestBody::Json(s) => s.clone(),
-            RequestBody::Raw { content, .. } => content.clone(),
-            RequestBody::FormUrlEncoded(items) => items
-                .iter()
-                .map(|kv| format!("{}={}", kv.key, kv.value))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        self.body_buf.set_text(body_text);
-        self.auth_form = AuthFormState::from_config(&self.current_request.auth);
-        self.kv_state.selected_row = 0;
-        self.tests_selected = 0;
-    }
-
-    pub fn apply_forms_to_request(&mut self) {
-        self.current_request.url = self.url_buf.as_str().to_string();
-        let body_str = self.body_buf.as_str();
-        if body_str.trim().is_empty() {
-            self.current_request.body = RequestBody::None;
+    pub fn open_project_picker(&mut self, cwd: PathBuf, recent: Vec<RecentProject>, allow_dismiss: bool) {
+        let view = if recent.is_empty() {
+            PickerView::Browse
         } else {
-            self.current_request.body = RequestBody::Json(body_str.to_string());
-        }
-        self.current_request.auth = self.auth_form.to_config();
-    }
-
-    pub fn active_kv_list(&self) -> &[KeyValue] {
-        match self.request_tab {
-            RequestTab::Headers => &self.current_request.headers,
-            RequestTab::Query => &self.current_request.query,
-            _ => &[],
-        }
-    }
-
-    pub fn active_kv_list_mut(&mut self) -> Option<&mut Vec<KeyValue>> {
-        match self.request_tab {
-            RequestTab::Headers => Some(&mut self.current_request.headers),
-            RequestTab::Query => Some(&mut self.current_request.query),
-            _ => None,
-        }
+            PickerView::Recent
+        };
+        self.modal = ModalState::ProjectPicker {
+            cwd: cwd.clone(),
+            browse_dir: cwd.clone(),
+            dir_entries: load_dir_entries(&cwd),
+            dir_selected: 0,
+            path_input: TextBuffer::from_text(cwd.display().to_string()),
+            recent,
+            recent_selected: 0,
+            view,
+            editing: false,
+            error: None,
+            allow_dismiss,
+        };
     }
 
     pub fn filtered_palette_actions(&self) -> Vec<(PaletteAction, &'static str)> {
@@ -1039,13 +1346,29 @@ impl AppState {
     }
 }
 
+pub type EnvEntry = (bool, String, String);
+pub type VarAutocompleteCandidates = (String, Vec<EnvEntry>);
+pub fn sorted_env_entries(env: &Environment) -> Vec<(bool, String, String)> {
+    let mut items: Vec<(bool, String, String)> = env
+        .variables
+        .iter()
+        .map(|(k, v)| (false, k.clone(), v.clone()))
+        .chain(
+            env.secrets
+                .iter()
+                .map(|(k, r)| (true, k.clone(), format!("•••• ({:?})", r.source))),
+        )
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xmres_core::HttpMethod;
 
     #[test]
-    fn cycles_environment_and_auth_form_roundtrips() {
+    fn cycles_environment_preserves_body_types_and_tracks_dirty_state() {
         let proj = ProjectConfig::default();
         let envs = vec![
             Environment {
@@ -1058,20 +1381,26 @@ mod tests {
             },
         ];
         let mut state = AppState::new(proj, envs, vec![], true);
-        state.cycle_environment();
-        assert_eq!(state.active_environment().unwrap().name, "staging");
+        assert!(!state.tab().is_dirty());
 
-        state.auth_form.kind = AuthKind::Bearer;
-        state.auth_form.token.set_text("tok-999");
-        state.apply_forms_to_request();
+        let next = state.tab_mut().cycle_environment();
+        assert_eq!(next.as_deref(), Some("staging"));
+        assert_eq!(state.tab().active_environment().unwrap().name, "staging");
+
+        state.tab_mut().body_kind = BodyKind::Raw;
+        state.tab_mut().raw_content_type = "text/xml".into();
+        state.tab_mut().body_buf.set_text("<ok/>");
+        state.tab_mut().apply_forms_to_request();
         assert_eq!(
-            state.current_request.auth,
-            AuthConfig::Bearer {
-                token: "tok-999".into()
+            state.tab().current_request.body,
+            RequestBody::Raw {
+                content: "<ok/>".into(),
+                content_type: Some("text/xml".into()),
             }
         );
+        assert!(state.tab().is_dirty());
 
-        state.current_request.method = state.current_request.method.next();
-        assert_eq!(state.current_request.method, HttpMethod::Post);
+        state.tab_mut().mark_saved();
+        assert!(!state.tab().is_dirty());
     }
 }

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::fs_util::{atomic_write, config_dir};
 
 const MAX_RECENT_PROJECTS: usize = 15;
 
@@ -22,12 +23,8 @@ pub struct RecentProjectsStore {
 
 impl RecentProjectsStore {
     pub fn default_location() -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(std::env::temp_dir);
         Self {
-            file_path: base.join("xmres").join("recent.json"),
+            file_path: config_dir().join("recent.json"),
         }
     }
 
@@ -42,7 +39,6 @@ impl RecentProjectsStore {
             return Vec::new();
         };
         let mut items: Vec<RecentProject> = serde_json::from_str(&raw).unwrap_or_default();
-        // Filter out directories that no longer have .xmres/
         items.retain(|p| p.path.join(".xmres").join("project.yaml").exists());
         items
     }
@@ -62,11 +58,8 @@ impl RecentProjectsStore {
         );
         items.truncate(MAX_RECENT_PROJECTS);
 
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string());
-        fs::write(&self.file_path, json)?;
+        atomic_write(&self.file_path, json.as_bytes(), false)?;
         Ok(())
     }
 }

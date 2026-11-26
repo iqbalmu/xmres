@@ -2,9 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use xmres_core::RequestSpec;
+use xmres_core::{AuthConfig, RequestSpec};
+use xmres_secrets::is_sensitive_header;
 
 use crate::Result;
+use crate::fs_util::{atomic_write, config_dir};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTabState {
@@ -31,6 +33,8 @@ pub struct SavedSession {
     pub sidebar_pct: Option<u16>,
     #[serde(default)]
     pub request_pct: Option<u16>,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -44,12 +48,8 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn default_location() -> Self {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(std::env::temp_dir);
         Self {
-            file_path: base.join("xmres").join("session.json"),
+            file_path: config_dir().join("session.json"),
         }
     }
 
@@ -65,48 +65,110 @@ impl SessionStore {
     }
 
     pub fn save(&self, session: &SavedSession) -> Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent)?;
+        let mut sanitized = session.clone();
+        for tab in &mut sanitized.tabs {
+            if let Some(req) = &mut tab.draft_request {
+                sanitize_request_for_session(req);
+            }
         }
-        let json = serde_json::to_string_pretty(session).unwrap_or_else(|_| "{}".to_string());
-        fs::write(&self.file_path, json)?;
+        if let Some(req) = &mut sanitized.scratchpad_request {
+            sanitize_request_for_session(req);
+        }
+
+        let json = serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| "{}".to_string());
+        atomic_write(&self.file_path, json.as_bytes(), true)?;
         Ok(())
     }
+}
+
+/// Strips literal inline credentials (keeping `{{var}}` template placeholders) before writing session state to disk.
+fn sanitize_request_for_session(req: &mut RequestSpec) {
+    match &mut req.auth {
+        AuthConfig::None => {}
+        AuthConfig::Bearer { token } => {
+            if !token.is_empty() && !contains_template_var(token) {
+                token.clear();
+            }
+        }
+        AuthConfig::Basic { password, .. } => {
+            if !password.is_empty() && !contains_template_var(password) {
+                password.clear();
+            }
+        }
+        AuthConfig::ApiKey { value, .. } => {
+            if !value.is_empty() && !contains_template_var(value) {
+                value.clear();
+            }
+        }
+    }
+
+    for h in &mut req.headers {
+        if is_sensitive_header(&h.key) && !h.value.is_empty() && !contains_template_var(&h.value) {
+            h.value.clear();
+        }
+    }
+}
+
+fn contains_template_var(s: &str) -> bool {
+    s.contains("{{") && s.contains("}}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use xmres_core::KeyValue;
 
     #[test]
-    fn roundtrips_saved_session() {
+    fn roundtrips_saved_session_and_redacts_inline_secrets() {
         let dir = tempdir().unwrap();
         let store = SessionStore::with_path(dir.path().join("session.json"));
+
+        let draft = RequestSpec {
+            auth: AuthConfig::Bearer {
+                token: "raw-inline-token".into(),
+            },
+            headers: vec![
+                KeyValue::new("Authorization", "Bearer inline"),
+                KeyValue::new("X-Api-Key", "{{api_key}}"),
+            ],
+            ..Default::default()
+        };
 
         let session = SavedSession {
             tabs: vec![SavedTabState {
                 root: PathBuf::from("/tmp/demo"),
                 active_env: Some("local".into()),
                 selected_request_id: Some("posts.list".into()),
-                draft_request: None,
+                draft_request: Some(draft),
             }],
             active_tab_idx: 0,
             show_sidebar: true,
             scratchpad_request: None,
             sidebar_pct: Some(30),
             request_pct: Some(50),
+            theme: Some("light".into()),
         };
         store.save(&session).unwrap();
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.sidebar_pct, Some(30));
         assert_eq!(loaded.request_pct, Some(50));
-        assert_eq!(loaded.tabs.len(), 1);
-        assert_eq!(loaded.tabs[0].active_env.as_deref(), Some("local"));
-        assert_eq!(
-            loaded.tabs[0].selected_request_id.as_deref(),
-            Some("posts.list")
-        );
+        assert_eq!(loaded.theme.as_deref(), Some("light"));
+        let draft = loaded.tabs[0].draft_request.as_ref().unwrap();
+        assert_eq!(draft.auth, AuthConfig::Bearer { token: String::new() });
+        assert_eq!(draft.headers[0].value, "");
+        assert_eq!(draft.headers[1].value, "{{api_key}}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("session.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

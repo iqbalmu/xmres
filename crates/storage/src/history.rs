@@ -4,11 +4,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use xmres_core::{AssertionResult, ExecutionResult};
-use xmres_secrets::{mask_headers, mask_secrets};
+use xmres_secrets::{mask_assertions, mask_headers, mask_secrets};
 
 use crate::Result;
 
 const MAX_BODY_PREVIEW_BYTES: usize = 64 * 1024;
+const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -38,7 +39,10 @@ impl HistoryStore {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS executions (
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS executions (
                 id TEXT PRIMARY KEY,
                 timestamp TEXT NOT NULL,
                 request_id TEXT,
@@ -56,6 +60,12 @@ impl HistoryStore {
             CREATE INDEX IF NOT EXISTS idx_executions_ts ON executions(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_executions_req ON executions(request_id);",
         )?;
+
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -65,6 +75,7 @@ impl HistoryStore {
             .error
             .as_deref()
             .map(|e| mask_secrets(e, secret_values));
+        let masked_assertions = mask_assertions(&result.assertions, secret_values);
 
         let (status, size_bytes, headers, body_preview) = match &result.response {
             Some(resp) => {
@@ -92,7 +103,7 @@ impl HistoryStore {
 
         let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "[]".into());
         let assertions_json =
-            serde_json::to_string(&result.assertions).unwrap_or_else(|_| "[]".into());
+            serde_json::to_string(&masked_assertions).unwrap_or_else(|_| "[]".into());
 
         self.conn.execute(
             "INSERT OR REPLACE INTO executions (
@@ -132,12 +143,18 @@ impl HistoryStore {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let like = format!("%{query}%");
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, timestamp, request_id, request_name, method, resolved_url,
                     status, duration_ms, size_bytes, error, headers_json, body_preview, assertions_json
              FROM executions
-             WHERE resolved_url LIKE ?1 OR request_name LIKE ?1 OR method LIKE ?1
+             WHERE resolved_url LIKE ?1 ESCAPE '\\'
+                OR request_name LIKE ?1 ESCAPE '\\'
+                OR method LIKE ?1 ESCAPE '\\'
              ORDER BY timestamp DESC
              LIMIT ?2",
         )?;
@@ -151,7 +168,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     let ts_raw: String = row.get(1)?;
     let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+        .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now));
     let status: Option<i64> = row.get(6)?;
     let duration_ms: i64 = row.get(7)?;
     let size_bytes: i64 = row.get(8)?;
@@ -183,7 +200,7 @@ mod tests {
     use xmres_core::{HttpMethod, ResponseData};
 
     #[test]
-    fn records_and_masks_secrets_in_sqlite_history() {
+    fn records_and_masks_secrets_including_assertions_in_sqlite_history() {
         let dir = tempdir().unwrap();
         let db = HistoryStore::open(&dir.path().join("history.db")).unwrap();
 
@@ -201,11 +218,17 @@ mod tests {
                 body: b"{\"echo\":\"my-secret-token\"}".to_vec(),
                 size_bytes: 26,
                 duration_ms: 42,
+                ttfb_ms: Some(15),
+                truncated: false,
                 protocol: "HTTP/1.1".into(),
                 cookies: vec![],
             }),
             error: None,
-            assertions: vec![],
+            assertions: vec![AssertionResult {
+                expression: "body.echo == \"my-secret-token\"".into(),
+                passed: false,
+                message: "got `my-secret-token`".into(),
+            }],
             duration_ms: 42,
         };
 
@@ -217,8 +240,14 @@ mod tests {
         assert!(items[0].resolved_url.contains("***"));
         assert_eq!(items[0].headers[0].1, "***");
         assert!(!items[0].body_preview.contains("my-secret-token"));
+        assert!(!items[0].assertions[0].message.contains("my-secret-token"));
+        assert!(!items[0].assertions[0].expression.contains("my-secret-token"));
 
         let searched = db.search("users", 10).unwrap();
         assert_eq!(searched.len(), 1);
+
+        // Literal `%` wildcard should not match unrelated entries.
+        let literal_pct = db.search("%", 10).unwrap();
+        assert!(literal_pct.is_empty());
     }
 }

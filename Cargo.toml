@@ -5,6 +5,7 @@ members = [
     "crates/http-client",
     "crates/storage",
     "crates/secrets",
+    "crates/app",
     "crates/cli",
     "crates/tui",
 ]
@@ -21,6 +22,7 @@ xmres-core = { path = "crates/core" }
 xmres-http-client = { path = "crates/http-client" }
 xmres-storage = { path = "crates/storage" }
 xmres-secrets = { path = "crates/secrets" }
+xmres-app = { path = "crates/app" }
 xmres-cli = { path = "crates/cli" }
 xmres-tui = { path = "crates/tui" }
 
@@ -34,6 +36,7 @@ anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "gzip", "brotli", "deflate"] }
 ratatui = "0.29"
 crossterm = "0.28"
+unicode-width = "0.2"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 keyring = "3"
@@ -65,5 +68,3 @@ xmres-cli.workspace = true
 xmres-tui.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
-clap.workspace = true
-tracing-subscriber.workspace = true
