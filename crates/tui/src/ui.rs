@@ -100,13 +100,17 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let label = if state.project_loaded {
             format!(" {} ", state.project.name)
         } else {
-            " No Project ".to_string()
+            " Scratchpad ".to_string()
         };
         cur_x = cur_x.saturating_add(label.len() as u16);
         spans.push(Span::styled(
             label,
             Style::default()
-                .fg(Color::White)
+                .fg(if state.project_loaded {
+                    Color::White
+                } else {
+                    Color::Yellow
+                })
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
@@ -924,10 +928,12 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
     frame.render_widget(Clear, area);
 
     let mode_tag = if *editing { "INSERT" } else { "NORMAL" };
-    let title = if *allow_dismiss {
+    let title = if state.pending_save_request.is_some() {
+        format!(" Choose or Init Project to Save Request [{mode_tag}] ")
+    } else if *allow_dismiss {
         format!(" Open / Initialize Project [{mode_tag}] ")
     } else {
-        format!(" Welcome to xmres — Open or Initialize Project [{mode_tag}] ")
+        format!(" Welcome to xmres — Open, Init, or Scratchpad [{mode_tag}] ")
     };
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -1076,7 +1082,7 @@ fn draw_project_picker(frame: &mut Frame, state: &AppState) {
         Line::from(" Esc: Normal mode  •  Ctrl+Space: Autocomplete  •  Enter: Open")
     } else {
         Line::from(
-            " 1-3 / Tab: Switch Panel  •  i: Edit Path  •  Arrows: Move/Browse  •  Enter: Open  •  Ctrl+N: Init",
+            " 1-3/Tab: Panel  •  i: Edit Path  •  Enter: Open  •  Ctrl+N: Init  •  Esc/x: Scratchpad",
         )
     };
     frame.render_widget(

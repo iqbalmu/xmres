@@ -513,6 +513,7 @@ pub struct AppState {
     pub palette_query: String,
     pub palette_selected: usize,
     pub layout: LayoutMap,
+    pub pending_save_request: Option<RequestSpec>,
     pub should_quit: bool,
 }
 
@@ -574,6 +575,7 @@ impl AppState {
             palette_query: String::new(),
             palette_selected: 0,
             layout: LayoutMap::default(),
+            pending_save_request: None,
             should_quit: false,
         };
         state.sync_forms_from_request();
@@ -723,6 +725,19 @@ impl AppState {
         let next_idx = self.active_tab_idx.min(self.tabs.len() - 1);
         self.restore_tab(next_idx);
         true
+    }
+
+    pub fn enter_scratchpad(&mut self) {
+        self.modal = ModalState::None;
+        self.show_sidebar = false;
+        self.focus = FocusPane::Request;
+        self.active_field = RequestField::Url;
+        if self.url_buf.as_str() == "{{base_url}}" {
+            self.url_buf.clear();
+            self.current_request.url.clear();
+        }
+        self.status_message =
+            "Scratchpad mode (no project) — press 's' to save to a project".to_string();
     }
 
     pub fn reload_project(

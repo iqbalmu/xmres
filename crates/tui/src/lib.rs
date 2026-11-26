@@ -173,11 +173,13 @@ async fn run_event_loop(
                     result,
                     secrets,
                 } => {
-                    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-                    let hstore =
-                        HistoryStore::open(&ProjectStore::new(&project_root).history_db_path());
-                    if let Ok(h) = hstore {
-                        let _ = h.record(&result, &secret_refs);
+                    if !project_root.as_os_str().is_empty() {
+                        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                        let hstore =
+                            HistoryStore::open(&ProjectStore::new(&project_root).history_db_path());
+                        if let Ok(h) = hstore {
+                            let _ = h.record(&result, &secret_refs);
+                        }
                     }
                     active_cancel = None;
                     if project_root == state.project_root {
@@ -1133,18 +1135,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                         if let Some(msg) = try_open_project(&chosen, runtime)? {
                             *error = Some(msg);
                         } else {
-                            let (proj, envs, cols) = (
-                                runtime.store.load_project()?,
-                                runtime.store.list_environments()?,
-                                runtime.store.list_collections()?,
-                            );
-                            state.open_or_switch_project(
-                                runtime.store.root().to_path_buf(),
-                                proj,
-                                envs,
-                                cols,
-                            );
-                            state.modal = ModalState::None;
+                            finish_open_project(state, runtime)?;
                         }
                     }
                     _ => apply_text_key(key, path_input, false),
@@ -1166,20 +1157,27 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 store.init_project(proj_name)?;
                 let (new_rt, loaded) = RuntimeCtx::open_dir(&target)?;
                 *runtime = new_rt;
-                if let Some((proj, envs, cols)) = loaded {
-                    state.open_or_switch_project(
-                        runtime.store.root().to_path_buf(),
-                        proj,
-                        envs,
-                        cols,
-                    );
+                if loaded.is_some() {
+                    finish_open_project(state, runtime)?;
+                } else {
+                    state.modal = ModalState::None;
                 }
-                state.modal = ModalState::None;
                 return Ok(());
             }
 
-            if key.code == KeyCode::Esc && *allow_dismiss {
-                state.modal = ModalState::None;
+            if key.code == KeyCode::Esc {
+                state.pending_save_request = None;
+                if *allow_dismiss {
+                    state.modal = ModalState::None;
+                } else {
+                    state.enter_scratchpad();
+                }
+                return Ok(());
+            }
+
+            if key.code == KeyCode::Char('x') {
+                state.pending_save_request = None;
+                state.enter_scratchpad();
                 return Ok(());
             }
 
@@ -1228,18 +1226,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                         if let Some(msg) = try_open_project(&chosen, runtime)? {
                             *error = Some(msg);
                         } else {
-                            let (proj, envs, cols) = (
-                                runtime.store.load_project()?,
-                                runtime.store.list_environments()?,
-                                runtime.store.list_collections()?,
-                            );
-                            state.open_or_switch_project(
-                                runtime.store.root().to_path_buf(),
-                                proj,
-                                envs,
-                                cols,
-                            );
-                            state.modal = ModalState::None;
+                            finish_open_project(state, runtime)?;
                         }
                     }
                     _ => {}
@@ -1258,18 +1245,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                         if let Some(msg) = try_open_project(&chosen, runtime)? {
                             *error = Some(msg);
                         } else {
-                            let (proj, envs, cols) = (
-                                runtime.store.load_project()?,
-                                runtime.store.list_environments()?,
-                                runtime.store.list_collections()?,
-                            );
-                            state.open_or_switch_project(
-                                runtime.store.root().to_path_buf(),
-                                proj,
-                                envs,
-                                cols,
-                            );
-                            state.modal = ModalState::None;
+                            finish_open_project(state, runtime)?;
                         }
                     }
                     _ => {}
@@ -1324,6 +1300,39 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                 },
             }
         }
+    }
+    Ok(())
+}
+
+fn finish_open_project(state: &mut AppState, runtime: &mut RuntimeCtx) -> Result<()> {
+    let proj = runtime.store.load_project()?;
+    let envs = runtime.store.list_environments()?;
+    let cols = runtime.store.list_collections()?;
+    state.open_or_switch_project(runtime.store.root().to_path_buf(), proj, envs, cols);
+    state.modal = ModalState::None;
+
+    if let Some(mut req) = state.pending_save_request.take() {
+        if req.id == "new-request" {
+            let count = state.flattened_entries().len() + 1;
+            req.id = format!("req-{count}");
+            req.name = format!("Request {count}");
+        }
+        if state.collections.is_empty() {
+            state.collections.push(Collection {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: None,
+                requests: Vec::new(),
+            });
+        }
+        let col = &mut state.collections[0];
+        col.requests.push(req.clone());
+        runtime.store.save_collection(col)?;
+        let col_name = col.name.clone();
+        state.current_collection_idx = Some(0);
+        state.current_request = req;
+        state.sync_forms_from_request();
+        state.status_message = format!("Saved `{}` to `{col_name}`", state.current_request.name);
     }
     Ok(())
 }
@@ -1423,11 +1432,32 @@ fn execute_action(
             }
         }
         PaletteAction::SaveRequest => {
+            state.apply_forms_to_request();
             if !state.project_loaded {
-                state.status_message = "Open or initialize a project first ('o')".to_string();
+                state.pending_save_request = Some(state.current_request.clone());
+                let cwd =
+                    std::env::current_dir().unwrap_or_else(|_| runtime.store.root().to_path_buf());
+                let recent = runtime.recent_store.list();
+                let view = if recent.is_empty() {
+                    PickerView::Browse
+                } else {
+                    PickerView::Recent
+                };
+                state.modal = ModalState::ProjectPicker {
+                    cwd: cwd.clone(),
+                    browse_dir: cwd.clone(),
+                    dir_entries: load_dir_entries(&cwd),
+                    dir_selected: 0,
+                    path_input: TextBuffer::from_text(cwd.display().to_string()),
+                    recent,
+                    recent_selected: 0,
+                    view,
+                    editing: false,
+                    error: None,
+                    allow_dismiss: true,
+                };
                 return Ok(());
             }
-            state.apply_forms_to_request();
             if state.collections.is_empty() {
                 state.collections.push(Collection {
                     id: "default".to_string(),
