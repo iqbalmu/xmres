@@ -32,21 +32,45 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
 
     let main_area = root[1];
     state.layout.main_area = main_area;
-    if state.show_sidebar {
-        let side = state.sidebar_pct.clamp(12, 60);
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(side),
-                Constraint::Percentage(100 - side),
-            ])
-            .split(main_area);
-        state.layout.collections_pane = cols[0];
-        draw_collections(frame, cols[0], state);
-        draw_right_workspace(frame, cols[1], state);
-    } else {
-        state.layout.collections_pane = Rect::default();
-        draw_right_workspace(frame, main_area, state);
+    match state.zoomed_pane {
+        Some(FocusPane::Collections) => {
+            state.layout.collections_pane = main_area;
+            state.layout.request_pane = Rect::default();
+            state.layout.response_pane = Rect::default();
+            draw_collections(frame, main_area, state);
+        }
+        Some(FocusPane::Request) => {
+            state.layout.collections_pane = Rect::default();
+            state.layout.response_pane = Rect::default();
+            state.layout.right_area = main_area;
+            state.layout.request_pane = main_area;
+            draw_request_pane(frame, main_area, state);
+        }
+        Some(FocusPane::Response) => {
+            state.layout.collections_pane = Rect::default();
+            state.layout.request_pane = Rect::default();
+            state.layout.right_area = main_area;
+            state.layout.response_pane = main_area;
+            draw_response_pane(frame, main_area, state);
+        }
+        None => {
+            if state.show_sidebar {
+                let side = state.sidebar_pct.clamp(12, 60);
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Percentage(side),
+                        Constraint::Percentage(100 - side),
+                    ])
+                    .split(main_area);
+                state.layout.collections_pane = cols[0];
+                draw_collections(frame, cols[0], state);
+                draw_right_workspace(frame, cols[1], state);
+            } else {
+                state.layout.collections_pane = Rect::default();
+                draw_right_workspace(frame, main_area, state);
+            }
+        }
     }
 
     draw_footer(frame, root[2], state);
@@ -891,12 +915,148 @@ fn draw_response_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
         },
     };
 
-    frame.render_widget(
-        Paragraph::new(body_widget_text)
-            .scroll((state.response_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        content_area,
-    );
+    let (display_text, total_matches) = if !state.response_search_query.is_empty() {
+        highlight_search_in_text(body_widget_text, &state.response_search_query)
+    } else {
+        (body_widget_text, 0)
+    };
+    let total_lines = display_text.lines.len().max(1);
+    let cur_line = (state.response_scroll as usize + 1).min(total_lines);
+
+    let mut status_badges = vec![Span::styled(
+        format!(" L{cur_line}/{total_lines} "),
+        Style::default().fg(Color::DarkGray),
+    )];
+    if !state.response_wrap {
+        status_badges.push(Span::styled(
+            " [NOWRAP] ",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if state.zoomed_pane == Some(FocusPane::Response) {
+        status_badges.push(Span::styled(
+            " [ZOOM] ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let badge_line = Line::from(status_badges);
+    let badge_w = badge_line.width() as u16;
+    if area.width > badge_w + 2 {
+        frame.render_widget(
+            Paragraph::new(badge_line),
+            Rect {
+                x: area.x + area.width - badge_w - 1,
+                y: area.y,
+                width: badge_w,
+                height: 1,
+            },
+        );
+    }
+
+    let show_search_bar = state.response_search_active || !state.response_search_query.is_empty();
+    let (body_rect, search_rect) = if show_search_bar && content_area.height > 2 {
+        (
+            Rect {
+                height: content_area.height - 1,
+                ..content_area
+            },
+            Some(Rect {
+                x: content_area.x,
+                y: content_area.y + content_area.height - 1,
+                width: content_area.width,
+                height: 1,
+            }),
+        )
+    } else {
+        (content_area, None)
+    };
+
+    let hscroll = if state.response_wrap {
+        0
+    } else {
+        state.response_hscroll
+    };
+    let mut para = Paragraph::new(display_text).scroll((state.response_scroll, hscroll));
+    if state.response_wrap {
+        para = para.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(para, body_rect);
+
+    if let Some(s_rect) = search_rect {
+        let mut spans = vec![Span::styled(
+            " / ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )];
+        spans.push(Span::raw(" "));
+        if state.response_search_active {
+            spans.extend(render_inline_with_cursor(&state.response_search_buf, true));
+        } else {
+            spans.push(Span::styled(
+                state.response_search_query.clone(),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        let match_info = if total_matches > 0 {
+            let cur = (state.response_search_match_idx % total_matches) + 1;
+            format!("  [{cur}/{total_matches}]  (n/N: Next/Prev, Esc: Clear)")
+        } else if !state.response_search_query.is_empty() {
+            "  [0 matches]  (Esc: Clear)".to_string()
+        } else {
+            "  (Enter: Find, Esc: Cancel)".to_string()
+        };
+        spans.push(Span::styled(match_info, Style::default().fg(Color::Gray)));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(30, 34, 46))),
+            s_rect,
+        );
+    }
+}
+
+fn highlight_search_in_text<'a>(text: Text<'a>, query: &str) -> (Text<'a>, usize) {
+    let q_lower = query.to_lowercase();
+    if q_lower.is_empty() {
+        return (text, 0);
+    }
+    let mut total_matches = 0usize;
+    let mut new_lines = Vec::with_capacity(text.lines.len());
+    for line in text.lines {
+        let mut new_spans = Vec::new();
+        for span in line.spans {
+            let content = span.content.as_ref();
+            let lower = content.to_lowercase();
+            let mut pos = 0usize;
+            while let Some(rel) = lower[pos..].find(&q_lower) {
+                let start = pos + rel;
+                let end = (start + q_lower.len()).min(content.len());
+                if start > pos {
+                    new_spans.push(Span::styled(content[pos..start].to_string(), span.style));
+                }
+                if content.is_char_boundary(start) && content.is_char_boundary(end) {
+                    new_spans.push(Span::styled(
+                        content[start..end].to_string(),
+                        Style::default()
+                            .bg(Color::Yellow)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    total_matches += 1;
+                }
+                pos = end;
+            }
+            if pos < content.len() {
+                new_spans.push(Span::styled(content[pos..].to_string(), span.style));
+            }
+        }
+        new_lines.push(Line::from(new_spans));
+    }
+    (Text::from(new_lines), total_matches)
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -1720,6 +1880,9 @@ fn draw_help_modal(frame: &mut Frame) {
         Line::from("  1 / 2 / 3        Focus [1] Collections, [2] Request, [3] Response"),
         Line::from("  Tab / Shift+Tab  Cycle sub-tabs inside active pane"),
         Line::from("  \\                Toggle Collections sidebar"),
+        Line::from("  z / f            Zoom / Unzoom active pane (Fullscreen)"),
+        Line::from("  w / / / n / N    Response: Toggle Wrap / Search / Next / Prev match"),
+        Line::from("  PgUp/Dn / g / G  Response: Page scroll / Top / Bottom"),
         Line::from("  Ctrl+Arrows / =  Resize panes / Reset pane sizes (or drag borders)"),
         Line::from(""),
         Line::from(Span::styled(

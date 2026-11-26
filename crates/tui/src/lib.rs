@@ -748,6 +748,80 @@ fn apply_text_key(key: KeyEvent, buf: &mut TextBuffer, multiline: bool) {
     }
 }
 
+fn response_plain_text(state: &AppState) -> (String, &'static str) {
+    match state.response_tab {
+        crate::state::ResponseTab::Curl => (xmres_core::curl::to_curl(&state.current_request), "sh"),
+        crate::state::ResponseTab::Body => match &state.last_result {
+            Some(res) => {
+                if let Some(err) = &res.error {
+                    (err.clone(), "txt")
+                } else if let Some(resp) = &res.response {
+                    if let Some(pretty) = resp.pretty_json() {
+                        (pretty, "json")
+                    } else {
+                        (resp.body_text().into_owned(), "txt")
+                    }
+                } else {
+                    (String::new(), "txt")
+                }
+            }
+            None => (String::new(), "txt"),
+        },
+        crate::state::ResponseTab::Headers => match &state.last_result {
+            Some(res) if res.response.is_some() => {
+                let s = res
+                    .response
+                    .as_ref()
+                    .unwrap()
+                    .headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (s, "txt")
+            }
+            _ => (String::new(), "txt"),
+        },
+        crate::state::ResponseTab::Tests => match &state.last_result {
+            Some(res) => {
+                let s = res
+                    .assertions
+                    .iter()
+                    .map(|a| {
+                        let tag = if a.passed { "PASS" } else { "FAIL" };
+                        format!("[{tag}] {} -- {}", a.expression, a.message)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (s, "txt")
+            }
+            None => (String::new(), "txt"),
+        },
+    }
+}
+
+fn jump_to_response_match(state: &mut AppState) {
+    let q = state.response_search_query.to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    let (txt, _) = response_plain_text(state);
+    let mut match_lines = Vec::new();
+    for (line_idx, line) in txt.lines().enumerate() {
+        let lower = line.to_lowercase();
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(&q) {
+            match_lines.push(line_idx);
+            pos += rel + q.len();
+        }
+    }
+    if !match_lines.is_empty() {
+        let idx = state.response_search_match_idx % match_lines.len();
+        state.response_search_match_idx = idx;
+        state.response_scroll = match_lines[idx].saturating_sub(2) as u16;
+    }
+}
+
 fn load_kv_cell_into_buf(state: &mut AppState) {
     let row = state.kv_state.selected_row;
     let col = state.kv_state.selected_col;
@@ -811,14 +885,57 @@ fn handle_normal_key(
     tx: &mpsc::UnboundedSender<AsyncEvent>,
     active_cancel: &mut Option<CancellationToken>,
 ) -> Result<()> {
+    if state.response_search_active {
+        match key.code {
+            KeyCode::Esc => {
+                state.response_search_active = false;
+                state.response_search_query.clear();
+                state.response_search_buf.clear();
+                state.response_search_match_idx = 0;
+            }
+            KeyCode::Enter => {
+                state.response_search_active = false;
+                state.response_search_query = state.response_search_buf.as_str().to_string();
+                jump_to_response_match(state);
+            }
+            _ => {
+                apply_text_key(key, &mut state.response_search_buf, false);
+                state.response_search_query = state.response_search_buf.as_str().to_string();
+                state.response_search_match_idx = 0;
+                jump_to_response_match(state);
+            }
+        }
+        return Ok(());
+    }
+
     match key.code {
         KeyCode::Char('q') => state.should_quit = true,
         KeyCode::Char('1') => {
             state.show_sidebar = true;
             state.focus = FocusPane::Collections;
+            if state.zoomed_pane.is_some() {
+                state.zoomed_pane = Some(FocusPane::Collections);
+            }
         }
-        KeyCode::Char('2') => state.focus = FocusPane::Request,
-        KeyCode::Char('3') => state.focus = FocusPane::Response,
+        KeyCode::Char('2') => {
+            state.focus = FocusPane::Request;
+            if state.zoomed_pane.is_some() {
+                state.zoomed_pane = Some(FocusPane::Request);
+            }
+        }
+        KeyCode::Char('3') => {
+            state.focus = FocusPane::Response;
+            if state.zoomed_pane.is_some() {
+                state.zoomed_pane = Some(FocusPane::Response);
+            }
+        }
+        KeyCode::Char('z') | KeyCode::Char('f') => {
+            if state.zoomed_pane == Some(state.focus) {
+                state.zoomed_pane = None;
+            } else {
+                state.zoomed_pane = Some(state.focus);
+            }
+        }
         KeyCode::Char('\\') => {
             state.show_sidebar = !state.show_sidebar;
             if !state.show_sidebar && state.focus == FocusPane::Collections {
@@ -862,13 +979,71 @@ fn handle_normal_key(
             if let Some(cancel) = active_cancel.take() {
                 cancel.cancel();
                 state.is_loading = false;
-                state.status_message = "Cancelling request...".to_string();
+                state.status_message = "Cancelled request".to_string();
+            } else if !state.response_search_query.is_empty() {
+                state.response_search_query.clear();
+                state.response_search_buf.clear();
+                state.response_search_match_idx = 0;
+            } else if state.zoomed_pane.is_some() {
+                state.zoomed_pane = None;
             }
         }
         KeyCode::Char('m') => {
             state.current_request.method = state.current_request.method.next();
         }
         KeyCode::Char('E') => state.open_env_manager(),
+        KeyCode::Char('w') if state.focus == FocusPane::Response => {
+            state.response_wrap = !state.response_wrap;
+            state.response_hscroll = 0;
+            state.status_message = if state.response_wrap {
+                "Response wrap: ON".to_string()
+            } else {
+                "Response wrap: OFF (use Left/Right to scroll)".to_string()
+            };
+        }
+        KeyCode::Char('/') if state.focus == FocusPane::Response => {
+            state.response_search_active = true;
+            state.response_search_buf.set_text(&state.response_search_query);
+        }
+        KeyCode::Char('n') if state.focus == FocusPane::Response && !state.response_search_query.is_empty() => {
+            state.response_search_match_idx = state.response_search_match_idx.saturating_add(1);
+            jump_to_response_match(state);
+        }
+        KeyCode::Char('N') if state.focus == FocusPane::Response && !state.response_search_query.is_empty() => {
+            state.response_search_match_idx = state.response_search_match_idx.saturating_sub(1);
+            jump_to_response_match(state);
+        }
+        KeyCode::PageDown if state.focus == FocusPane::Response => {
+            state.response_scroll = state.response_scroll.saturating_add(15);
+        }
+        KeyCode::PageUp if state.focus == FocusPane::Response => {
+            state.response_scroll = state.response_scroll.saturating_sub(15);
+        }
+        KeyCode::Char('d')
+            if state.focus == FocusPane::Response && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.response_scroll = state.response_scroll.saturating_add(15);
+        }
+        KeyCode::Char('u')
+            if state.focus == FocusPane::Response && key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            state.response_scroll = state.response_scroll.saturating_sub(15);
+        }
+        KeyCode::Char('g') | KeyCode::Home if state.focus == FocusPane::Response => {
+            state.response_scroll = 0;
+            state.response_hscroll = 0;
+        }
+        KeyCode::Char('G') | KeyCode::End if state.focus == FocusPane::Response => {
+            let (txt, _) = response_plain_text(state);
+            let lines = txt.lines().count();
+            state.response_scroll = lines.saturating_sub(5) as u16;
+        }
+        KeyCode::Left | KeyCode::Char('h') if state.focus == FocusPane::Response && !state.response_wrap => {
+            state.response_hscroll = state.response_hscroll.saturating_sub(4);
+        }
+        KeyCode::Right | KeyCode::Char('l') if state.focus == FocusPane::Response && !state.response_wrap => {
+            state.response_hscroll = state.response_hscroll.saturating_add(4);
+        }
         KeyCode::Char('n') => {
             execute_action(
                 PaletteAction::NewRequest,
@@ -2136,13 +2311,19 @@ fn execute_action(
             state.status_message = format!("Saved `{}`", state.current_request.name);
         }
         PaletteAction::OpenExternalEditor => {
+            let is_response = state.focus == FocusPane::Response;
+            let (content, ext) = if is_response {
+                response_plain_text(state)
+            } else {
+                (state.body_buf.as_str().to_string(), "json")
+            };
             disable_raw_mode()?;
             execute!(
                 terminal.backend_mut(),
                 LeaveAlternateScreen,
                 DisableMouseCapture
             )?;
-            let edited = edit_in_external_editor(state.body_buf.as_str(), "json");
+            let edited = edit_in_external_editor(&content, ext);
             enable_raw_mode()?;
             execute!(
                 terminal.backend_mut(),
@@ -2152,10 +2333,14 @@ fn execute_action(
             terminal.clear()?;
 
             match edited {
-                Ok(content) => {
-                    state.body_buf.set_text(content);
-                    state.apply_forms_to_request();
-                    state.status_message = "Updated body from $EDITOR".to_string();
+                Ok(updated) => {
+                    if is_response {
+                        state.status_message = "Closed response in $EDITOR".to_string();
+                    } else {
+                        state.body_buf.set_text(updated);
+                        state.apply_forms_to_request();
+                        state.status_message = "Updated body from $EDITOR".to_string();
+                    }
                 }
                 Err(e) => {
                     state.status_message = format!("Editor error: {e}");
