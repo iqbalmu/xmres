@@ -1,0 +1,67 @@
+id: dummyjson
+name: DummyJSON
+description: Sample e-commerce & auth REST API collection
+requests:
+  - id: products.list
+    name: List Products
+    method: GET
+    url: https://dummyjson.com/products
+    query:
+      - key: limit
+        value: "5"
+        enabled: true
+      - key: select
+        value: title,price
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - response.time < 5000
+      - body.products.0.title exists
+  - id: products.search
+    name: Search Products
+    method: GET
+    url: https://dummyjson.com/products/search
+    query:
+      - key: q
+        value: phone
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.total > 0
+  - id: products.add
+    name: Add Product
+    method: POST
+    url: https://dummyjson.com/products/add
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: json
+      data: |-
+        {
+          "title": "Mechanical Keyboard",
+          "price": 120
+        }
+    tests:
+      - status == 201
+      - body.title == "Mechanical Keyboard"
+      - body.id exists
