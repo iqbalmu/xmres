@@ -11,18 +11,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xmres_core::{
-    Collection, ExecutionResult, ProjectConfig, RequestSpec, VariableContext,
-    testing::evaluate_assertions,
+    ApiKeyLocation, Collection, ExecutionResult, KeyValue, ProjectConfig, RequestSpec,
+    VariableContext, testing::evaluate_assertions,
 };
 use xmres_http_client::HttpClient;
 use xmres_secrets::{CompositeSecretStore, SecretStore};
@@ -31,7 +35,7 @@ use xmres_storage::{ProjectStore, history::HistoryStore};
 
 use crate::editor::edit_in_external_editor;
 use crate::state::{
-    AppState, FocusPane, InputMode, ModalState, PaletteAction, RequestField, RequestTab,
+    AppState, AuthKind, FocusPane, InputMode, ModalState, PaletteAction, RequestField, RequestTab,
 };
 use crate::text_edit::TextBuffer;
 
@@ -110,14 +114,18 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_event_loop(&mut terminal, &mut state, &client, &mut runtime).await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     res
@@ -149,30 +157,183 @@ async fn run_event_loop(
                         format!("Error: {err}")
                     } else if let Some(resp) = &result.response {
                         format!(
-                            "Completed {} {} in {}ms",
+                            "{} {} in {}ms",
                             resp.status, resp.status_text, resp.duration_ms
                         )
                     } else {
-                        "Completed".to_string()
+                        "Done".to_string()
                     };
                     state.last_result = Some(result);
                 }
             }
         }
 
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-        {
-            handle_key(
-                key,
-                terminal,
-                state,
-                client,
-                runtime,
-                &tx,
-                &mut active_cancel,
-            )?;
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(key) => {
+                    handle_key(
+                        key,
+                        terminal,
+                        state,
+                        client,
+                        runtime,
+                        &tx,
+                        &mut active_cancel,
+                    )?;
+                }
+                Event::Mouse(mouse) => {
+                    handle_mouse(
+                        mouse,
+                        terminal,
+                        state,
+                        client,
+                        runtime,
+                        &tx,
+                        &mut active_cancel,
+                    )?;
+                }
+                _ => {}
+            }
         }
+    }
+
+    Ok(())
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
+fn handle_mouse(
+    mouse: MouseEvent,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+    client: &HttpClient,
+    runtime: &mut RuntimeCtx,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    active_cancel: &mut Option<CancellationToken>,
+) -> Result<()> {
+    if !matches!(state.modal, ModalState::None) || state.mode == InputMode::CommandPalette {
+        return Ok(());
+    }
+
+    let col = mouse.column;
+    let row = mouse.row;
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if rect_contains(state.layout.response_pane, col, row) {
+                state.response_scroll = state.response_scroll.saturating_sub(3);
+            } else if rect_contains(state.layout.collections_pane, col, row) {
+                state.selected_entry_idx = state.selected_entry_idx.saturating_sub(1);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if rect_contains(state.layout.response_pane, col, row) {
+                state.response_scroll = state.response_scroll.saturating_add(3);
+            } else if rect_contains(state.layout.collections_pane, col, row) {
+                let len = state.flattened_entries().len();
+                if state.selected_entry_idx + 1 < len {
+                    state.selected_entry_idx += 1;
+                }
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if state.mode == InputMode::Insert {
+                commit_insert_cell(state);
+                state.mode = InputMode::Normal;
+            }
+
+            if rect_contains(state.layout.env_btn, col, row) {
+                state.cycle_environment();
+            } else if rect_contains(state.layout.open_btn, col, row) {
+                execute_action(
+                    PaletteAction::OpenProject,
+                    terminal,
+                    state,
+                    client,
+                    runtime,
+                    tx,
+                    active_cancel,
+                )?;
+            } else if rect_contains(state.layout.help_btn, col, row) {
+                state.modal = ModalState::Help;
+            } else if rect_contains(state.layout.method_btn, col, row) {
+                state.focus = FocusPane::Request;
+                state.current_request.method = state.current_request.method.next();
+            } else if rect_contains(state.layout.send_btn, col, row) {
+                if state.is_loading {
+                    execute_action(
+                        PaletteAction::CancelRequest,
+                        terminal,
+                        state,
+                        client,
+                        runtime,
+                        tx,
+                        active_cancel,
+                    )?;
+                } else {
+                    execute_action(
+                        PaletteAction::SendRequest,
+                        terminal,
+                        state,
+                        client,
+                        runtime,
+                        tx,
+                        active_cancel,
+                    )?;
+                }
+            } else if rect_contains(state.layout.url_box, col, row) {
+                state.focus = FocusPane::Request;
+                state.active_field = RequestField::Url;
+                state.mode = InputMode::Insert;
+            } else if let Some((tab, _)) = state
+                .layout
+                .req_tab_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .copied()
+            {
+                state.focus = FocusPane::Request;
+                state.request_tab = tab;
+                state.active_field = RequestField::TabContent;
+            } else if let Some((tab, _)) = state
+                .layout
+                .resp_tab_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .copied()
+            {
+                state.focus = FocusPane::Response;
+                state.response_tab = tab;
+            } else if rect_contains(state.layout.collections_pane, col, row) {
+                state.focus = FocusPane::Collections;
+                let top = state.layout.collection_items_top_y;
+                if row >= top {
+                    let idx = (row - top) as usize;
+                    if idx < state.flattened_entries().len() {
+                        state.selected_entry_idx = idx;
+                        state.load_selected_entry();
+                    }
+                }
+            } else if rect_contains(state.layout.req_content, col, row) {
+                state.focus = FocusPane::Request;
+                state.active_field = RequestField::TabContent;
+                if state.request_tab == RequestTab::Body {
+                    state.mode = InputMode::Insert;
+                }
+            } else if rect_contains(state.layout.request_pane, col, row) {
+                state.focus = FocusPane::Request;
+            } else if rect_contains(state.layout.response_pane, col, row) {
+                state.focus = FocusPane::Response;
+            }
+        }
+        _ => {}
     }
 
     Ok(())
@@ -199,8 +360,23 @@ fn handle_key(
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        commit_insert_cell(state);
         return execute_action(
             PaletteAction::SaveRequest,
+            terminal,
+            state,
+            client,
+            runtime,
+            tx,
+            active_cancel,
+        );
+    }
+
+    if key.code == KeyCode::F(5) {
+        commit_insert_cell(state);
+        state.mode = InputMode::Normal;
+        return execute_action(
+            PaletteAction::SendRequest,
             terminal,
             state,
             client,
@@ -239,133 +415,319 @@ fn handle_key(
             }
             _ => {}
         },
-        InputMode::Insert => {
-            let buf = match state.active_field {
-                RequestField::Url => &mut state.url_buf,
-                RequestField::BodyOrTabText => &mut state.tab_editor_buf,
-            };
-            match key.code {
-                KeyCode::Esc => {
-                    state.apply_tab_buffer_to_request();
-                    state.mode = InputMode::Normal;
-                }
-                KeyCode::Enter => {
-                    if state.active_field == RequestField::Url {
-                        state.apply_tab_buffer_to_request();
-                        state.mode = InputMode::Normal;
-                    } else {
-                        buf.insert_char('\n');
-                        state.apply_tab_buffer_to_request();
-                    }
-                }
-                KeyCode::Left => buf.move_left(),
-                KeyCode::Right => buf.move_right(),
-                KeyCode::Up if state.active_field == RequestField::BodyOrTabText => buf.move_up(),
-                KeyCode::Down if state.active_field == RequestField::BodyOrTabText => {
-                    buf.move_down()
-                }
-                KeyCode::Home => buf.move_home(),
-                KeyCode::End => buf.move_end(),
-                KeyCode::Backspace => {
-                    buf.backspace();
-                    state.apply_tab_buffer_to_request();
-                }
-                KeyCode::Delete => {
-                    buf.delete();
-                    state.apply_tab_buffer_to_request();
-                }
-                KeyCode::Char(c) => {
-                    buf.insert_char(c);
-                    state.apply_tab_buffer_to_request();
-                }
-                _ => {}
+        InputMode::Insert => handle_insert_key(key, state),
+        InputMode::Normal => {
+            handle_normal_key(key, terminal, state, client, runtime, tx, active_cancel)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_insert_key(key: KeyEvent, state: &mut AppState) {
+    if key.code == KeyCode::Esc {
+        commit_insert_cell(state);
+        state.mode = InputMode::Normal;
+        return;
+    }
+
+    if state.active_field == RequestField::Url {
+        if key.code == KeyCode::Enter {
+            state.apply_forms_to_request();
+            state.mode = InputMode::Normal;
+            return;
+        }
+        apply_text_key(key, &mut state.url_buf, false);
+        state.apply_forms_to_request();
+        return;
+    }
+
+    match state.request_tab {
+        RequestTab::Body => {
+            apply_text_key(key, &mut state.body_buf, true);
+            state.apply_forms_to_request();
+        }
+        RequestTab::Headers | RequestTab::Query => {
+            if key.code == KeyCode::Enter {
+                commit_insert_cell(state);
+                state.mode = InputMode::Normal;
+            } else if key.code == KeyCode::Tab {
+                commit_insert_cell(state);
+                state.kv_state.selected_col = usize::from(state.kv_state.selected_col == 0);
+                load_kv_cell_into_buf(state);
+            } else {
+                apply_text_key(key, &mut state.kv_state.edit_buf, false);
             }
         }
-        InputMode::Normal => match key.code {
-            KeyCode::Char('q') => state.should_quit = true,
-            KeyCode::Char('1') => state.focus = FocusPane::Collections,
-            KeyCode::Char('2') => state.focus = FocusPane::Request,
-            KeyCode::Char('3') => state.focus = FocusPane::Response,
-            KeyCode::Tab => match state.focus {
-                FocusPane::Request => switch_request_tab(state, state.request_tab.next()),
-                FocusPane::Response => state.response_tab = state.response_tab.next(),
-                FocusPane::Collections => {}
-            },
-            KeyCode::BackTab => match state.focus {
-                FocusPane::Request => switch_request_tab(state, state.request_tab.prev()),
-                FocusPane::Response => state.response_tab = state.response_tab.prev(),
-                FocusPane::Collections => {}
-            },
-            KeyCode::Char('o') => {
-                execute_action(
-                    PaletteAction::OpenProject,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
+        RequestTab::Auth => {
+            if key.code == KeyCode::Enter {
+                state.apply_forms_to_request();
+                state.mode = InputMode::Normal;
+            } else if let Some(buf) = state.auth_form.active_buffer_mut() {
+                apply_text_key(key, buf, false);
+                state.apply_forms_to_request();
             }
-            KeyCode::Char('?') => {
-                state.modal = ModalState::Help;
+        }
+        RequestTab::Tests => {
+            if key.code == KeyCode::Enter {
+                commit_insert_cell(state);
+                state.mode = InputMode::Normal;
+            } else {
+                apply_text_key(key, &mut state.tests_edit_buf, false);
             }
-            KeyCode::Char('r') => {
-                execute_action(
-                    PaletteAction::SendRequest,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
+        }
+    }
+}
+
+fn apply_text_key(key: KeyEvent, buf: &mut TextBuffer, multiline: bool) {
+    match key.code {
+        KeyCode::Enter if multiline => buf.insert_char('\n'),
+        KeyCode::Left => buf.move_left(),
+        KeyCode::Right => buf.move_right(),
+        KeyCode::Up if multiline => buf.move_up(),
+        KeyCode::Down if multiline => buf.move_down(),
+        KeyCode::Home => buf.move_home(),
+        KeyCode::End => buf.move_end(),
+        KeyCode::Backspace => buf.backspace(),
+        KeyCode::Delete => buf.delete(),
+        KeyCode::Char(c) => buf.insert_char(c),
+        _ => {}
+    }
+}
+
+fn load_kv_cell_into_buf(state: &mut AppState) {
+    let row = state.kv_state.selected_row;
+    let col = state.kv_state.selected_col;
+    let text = state
+        .active_kv_list()
+        .get(row)
+        .map(|kv| {
+            if col == 0 {
+                kv.key.clone()
+            } else {
+                kv.value.clone()
             }
-            KeyCode::Esc => {
-                if let Some(cancel) = active_cancel.take() {
-                    cancel.cancel();
-                    state.is_loading = false;
-                    state.status_message = "Cancelling request...".to_string();
+        })
+        .unwrap_or_default();
+    state.kv_state.edit_buf.set_text(text);
+}
+
+fn commit_insert_cell(state: &mut AppState) {
+    if state.mode != InputMode::Insert || state.active_field != RequestField::TabContent {
+        state.apply_forms_to_request();
+        return;
+    }
+    match state.request_tab {
+        RequestTab::Headers | RequestTab::Query => {
+            let row = state.kv_state.selected_row;
+            let col = state.kv_state.selected_col;
+            let val = state.kv_state.edit_buf.as_str().to_string();
+            if let Some(list) = state.active_kv_list_mut()
+                && let Some(item) = list.get_mut(row)
+            {
+                if col == 0 {
+                    item.key = val;
+                } else {
+                    item.value = val;
                 }
             }
-            KeyCode::Char('m') => {
-                state.current_request.method = state.current_request.method.next();
+        }
+        RequestTab::Tests => {
+            let idx = state.tests_selected;
+            let val = state.tests_edit_buf.as_str().trim().to_string();
+            if idx < state.current_request.tests.len() {
+                if val.is_empty() {
+                    state.current_request.tests.remove(idx);
+                    state.tests_selected = state.tests_selected.saturating_sub(1);
+                } else {
+                    state.current_request.tests[idx] = val;
+                }
             }
-            KeyCode::Char('E') => state.cycle_environment(),
-            KeyCode::Char('n') => {
-                execute_action(
-                    PaletteAction::NewRequest,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
+        }
+        _ => {}
+    }
+    state.apply_forms_to_request();
+}
+
+fn handle_normal_key(
+    key: KeyEvent,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+    client: &HttpClient,
+    runtime: &mut RuntimeCtx,
+    tx: &mpsc::UnboundedSender<AsyncEvent>,
+    active_cancel: &mut Option<CancellationToken>,
+) -> Result<()> {
+    match key.code {
+        KeyCode::Char('q') => state.should_quit = true,
+        KeyCode::Char('1') => {
+            state.show_sidebar = true;
+            state.focus = FocusPane::Collections;
+        }
+        KeyCode::Char('2') => state.focus = FocusPane::Request,
+        KeyCode::Char('3') => state.focus = FocusPane::Response,
+        KeyCode::Char('\\') => {
+            state.show_sidebar = !state.show_sidebar;
+            if !state.show_sidebar && state.focus == FocusPane::Collections {
+                state.focus = FocusPane::Request;
             }
-            KeyCode::Char('s') => {
-                execute_action(
-                    PaletteAction::SaveRequest,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
+        }
+        KeyCode::Tab => match state.focus {
+            FocusPane::Request => state.request_tab = state.request_tab.next(),
+            FocusPane::Response => state.response_tab = state.response_tab.next(),
+            FocusPane::Collections => {}
+        },
+        KeyCode::BackTab => match state.focus {
+            FocusPane::Request => state.request_tab = state.request_tab.prev(),
+            FocusPane::Response => state.response_tab = state.response_tab.prev(),
+            FocusPane::Collections => {}
+        },
+        KeyCode::Char('o') => {
+            execute_action(
+                PaletteAction::OpenProject,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('?') => state.modal = ModalState::Help,
+        KeyCode::Char('r') => {
+            execute_action(
+                PaletteAction::SendRequest,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Esc => {
+            if let Some(cancel) = active_cancel.take() {
+                cancel.cancel();
+                state.is_loading = false;
+                state.status_message = "Cancelling request...".to_string();
             }
-            KeyCode::Char('R') => {
-                execute_action(
-                    PaletteAction::RenameRequest,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
+        }
+        KeyCode::Char('m') => {
+            state.current_request.method = state.current_request.method.next();
+        }
+        KeyCode::Char('E') => state.cycle_environment(),
+        KeyCode::Char('n') => {
+            execute_action(
+                PaletteAction::NewRequest,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('s') => {
+            execute_action(
+                PaletteAction::SaveRequest,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('R') => {
+            execute_action(
+                PaletteAction::RenameRequest,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('e') => {
+            execute_action(
+                PaletteAction::OpenExternalEditor,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('c') => {
+            execute_action(
+                PaletteAction::ShowCurl,
+                terminal,
+                state,
+                client,
+                runtime,
+                tx,
+                active_cancel,
+            )?;
+        }
+        KeyCode::Char('u') => {
+            state.focus = FocusPane::Request;
+            state.active_field = RequestField::Url;
+            state.mode = InputMode::Insert;
+        }
+        KeyCode::Char('b') => {
+            state.focus = FocusPane::Request;
+            state.request_tab = RequestTab::Body;
+            state.active_field = RequestField::TabContent;
+            state.mode = InputMode::Insert;
+        }
+        KeyCode::Char('i') => {
+            state.focus = FocusPane::Request;
+            enter_edit_on_active_field(state);
+        }
+        KeyCode::Char('[') => state.response_tab = state.response_tab.prev(),
+        KeyCode::Char(']') => state.response_tab = state.response_tab.next(),
+        KeyCode::Char('a') if state.focus == FocusPane::Request => match state.request_tab {
+            RequestTab::Headers | RequestTab::Query => {
+                if let Some(list) = state.active_kv_list_mut() {
+                    list.push(KeyValue::new("", ""));
+                    state.kv_state.selected_row = list.len() - 1;
+                    state.kv_state.selected_col = 0;
+                    load_kv_cell_into_buf(state);
+                    state.active_field = RequestField::TabContent;
+                    state.mode = InputMode::Insert;
+                }
             }
-            KeyCode::Char('d') | KeyCode::Delete => {
+            RequestTab::Tests => {
+                state.current_request.tests.push(String::new());
+                state.tests_selected = state.current_request.tests.len() - 1;
+                state.tests_edit_buf.clear();
+                state.active_field = RequestField::TabContent;
+                state.mode = InputMode::Insert;
+            }
+            _ => {}
+        },
+        KeyCode::Char('x') if state.focus == FocusPane::Request => match state.request_tab {
+            RequestTab::Headers | RequestTab::Query => {
+                let row = state.kv_state.selected_row;
+                if let Some(list) = state.active_kv_list_mut()
+                    && let Some(item) = list.get_mut(row)
+                {
+                    item.enabled = !item.enabled;
+                }
+            }
+            RequestTab::Auth if state.auth_form.kind == AuthKind::ApiKey => {
+                state.auth_form.api_location = match state.auth_form.api_location {
+                    ApiKeyLocation::Header => ApiKeyLocation::Query,
+                    ApiKeyLocation::Query => ApiKeyLocation::Header,
+                };
+                state.apply_forms_to_request();
+            }
+            _ => {}
+        },
+        KeyCode::Char('d') | KeyCode::Delete => match state.focus {
+            FocusPane::Collections => {
                 execute_action(
                     PaletteAction::DeleteRequest,
                     terminal,
@@ -376,77 +738,137 @@ fn handle_key(
                     active_cancel,
                 )?;
             }
-            KeyCode::Char('e') => {
-                execute_action(
-                    PaletteAction::OpenExternalEditor,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
-            }
-            KeyCode::Char('c') => {
-                execute_action(
-                    PaletteAction::ShowCurl,
-                    terminal,
-                    state,
-                    client,
-                    runtime,
-                    tx,
-                    active_cancel,
-                )?;
-            }
-            KeyCode::Char('i') => {
-                state.focus = FocusPane::Request;
-                state.mode = InputMode::Insert;
-            }
-            KeyCode::Char('u') => {
-                state.focus = FocusPane::Request;
-                state.active_field = RequestField::Url;
-                state.mode = InputMode::Insert;
-            }
-            KeyCode::Char('b') => {
-                state.focus = FocusPane::Request;
-                state.active_field = RequestField::BodyOrTabText;
-                state.mode = InputMode::Insert;
-            }
-            KeyCode::Char('[') => state.response_tab = state.response_tab.prev(),
-            KeyCode::Char(']') => state.response_tab = state.response_tab.next(),
-            KeyCode::Char('j') | KeyCode::Down => match state.focus {
-                FocusPane::Collections => {
-                    let len = state.flattened_entries().len();
-                    if state.selected_entry_idx + 1 < len {
-                        state.selected_entry_idx += 1;
+            FocusPane::Request => match state.request_tab {
+                RequestTab::Headers | RequestTab::Query => {
+                    let row = state.kv_state.selected_row;
+                    if let Some(list) = state.active_kv_list_mut()
+                        && row < list.len()
+                    {
+                        list.remove(row);
+                        state.kv_state.selected_row = state.kv_state.selected_row.saturating_sub(1);
                     }
                 }
-                FocusPane::Response => {
-                    state.response_scroll = state.response_scroll.saturating_add(1);
+                RequestTab::Tests => {
+                    let idx = state.tests_selected;
+                    if idx < state.current_request.tests.len() {
+                        state.current_request.tests.remove(idx);
+                        state.tests_selected = state.tests_selected.saturating_sub(1);
+                    }
                 }
-                FocusPane::Request => {
-                    state.active_field = RequestField::BodyOrTabText;
-                }
+                _ => {}
             },
-            KeyCode::Char('k') | KeyCode::Up => match state.focus {
-                FocusPane::Collections => {
-                    state.selected_entry_idx = state.selected_entry_idx.saturating_sub(1);
-                }
-                FocusPane::Response => {
-                    state.response_scroll = state.response_scroll.saturating_sub(1);
-                }
-                FocusPane::Request => {
-                    state.active_field = RequestField::Url;
-                }
-            },
-            KeyCode::Enter if state.focus == FocusPane::Collections => {
-                state.load_selected_entry();
-            }
-            _ => {}
+            FocusPane::Response => {}
         },
+        KeyCode::Left | KeyCode::Char('h') if state.focus == FocusPane::Request => {
+            match state.request_tab {
+                RequestTab::Headers | RequestTab::Query => state.kv_state.selected_col = 0,
+                RequestTab::Auth => {
+                    state.auth_form.kind = state.auth_form.kind.prev();
+                    state.auth_form.field_idx = 0;
+                    state.apply_forms_to_request();
+                }
+                _ => {}
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') if state.focus == FocusPane::Request => {
+            match state.request_tab {
+                RequestTab::Headers | RequestTab::Query => state.kv_state.selected_col = 1,
+                RequestTab::Auth => {
+                    state.auth_form.kind = state.auth_form.kind.next();
+                    state.auth_form.field_idx = 0;
+                    state.apply_forms_to_request();
+                }
+                _ => {}
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => match state.focus {
+            FocusPane::Collections => {
+                let len = state.flattened_entries().len();
+                if state.selected_entry_idx + 1 < len {
+                    state.selected_entry_idx += 1;
+                }
+            }
+            FocusPane::Response => {
+                state.response_scroll = state.response_scroll.saturating_add(1);
+            }
+            FocusPane::Request => match state.request_tab {
+                RequestTab::Headers | RequestTab::Query => {
+                    let len = state.active_kv_list().len();
+                    if state.kv_state.selected_row + 1 < len {
+                        state.kv_state.selected_row += 1;
+                    }
+                }
+                RequestTab::Auth => {
+                    let max = state.auth_form.field_count();
+                    if state.auth_form.field_idx + 1 < max {
+                        state.auth_form.field_idx += 1;
+                    }
+                }
+                RequestTab::Tests => {
+                    let len = state.current_request.tests.len();
+                    if state.tests_selected + 1 < len {
+                        state.tests_selected += 1;
+                    }
+                }
+                RequestTab::Body => state.active_field = RequestField::TabContent,
+            },
+        },
+        KeyCode::Char('k') | KeyCode::Up => match state.focus {
+            FocusPane::Collections => {
+                state.selected_entry_idx = state.selected_entry_idx.saturating_sub(1);
+            }
+            FocusPane::Response => {
+                state.response_scroll = state.response_scroll.saturating_sub(1);
+            }
+            FocusPane::Request => match state.request_tab {
+                RequestTab::Headers | RequestTab::Query => {
+                    state.kv_state.selected_row = state.kv_state.selected_row.saturating_sub(1);
+                }
+                RequestTab::Auth => {
+                    state.auth_form.field_idx = state.auth_form.field_idx.saturating_sub(1);
+                }
+                RequestTab::Tests => {
+                    state.tests_selected = state.tests_selected.saturating_sub(1);
+                }
+                RequestTab::Body => state.active_field = RequestField::Url,
+            },
+        },
+        KeyCode::Enter => match state.focus {
+            FocusPane::Collections => state.load_selected_entry(),
+            FocusPane::Request => enter_edit_on_active_field(state),
+            FocusPane::Response => {}
+        },
+        _ => {}
     }
 
     Ok(())
+}
+
+fn enter_edit_on_active_field(state: &mut AppState) {
+    if state.active_field == RequestField::Url {
+        state.mode = InputMode::Insert;
+        return;
+    }
+    match state.request_tab {
+        RequestTab::Body => state.mode = InputMode::Insert,
+        RequestTab::Headers | RequestTab::Query => {
+            if !state.active_kv_list().is_empty() {
+                load_kv_cell_into_buf(state);
+                state.mode = InputMode::Insert;
+            }
+        }
+        RequestTab::Auth => {
+            if state.auth_form.kind != AuthKind::None {
+                state.mode = InputMode::Insert;
+            }
+        }
+        RequestTab::Tests => {
+            if let Some(expr) = state.current_request.tests.get(state.tests_selected) {
+                state.tests_edit_buf.set_text(expr);
+                state.mode = InputMode::Insert;
+            }
+        }
+    }
 }
 
 fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCtx) -> Result<()> {
@@ -504,14 +926,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                     }
                     state.modal = ModalState::None;
                 }
-                KeyCode::Left => name.move_left(),
-                KeyCode::Right => name.move_right(),
-                KeyCode::Home => name.move_home(),
-                KeyCode::End => name.move_end(),
-                KeyCode::Backspace => name.backspace(),
-                KeyCode::Delete => name.delete(),
-                KeyCode::Char(c) => name.insert_char(c),
-                _ => {}
+                _ => apply_text_key(key, name, false),
             }
         }
         ModalState::NewRequest {
@@ -557,24 +972,14 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                     runtime.store.save_collection(&state.collections[c_idx])?;
                     state.current_collection_idx = Some(c_idx);
                     state.current_request = req;
-                    state.url_buf.set_text(&state.current_request.url);
-                    state.sync_tab_buffer_from_request();
+                    state.sync_forms_from_request();
                     state.status_message = format!("Created `{}`", state.current_request.name);
                 }
                 state.modal = ModalState::None;
             }
             _ => {
                 let target = if *active_field == 0 { name } else { collection };
-                match key.code {
-                    KeyCode::Left => target.move_left(),
-                    KeyCode::Right => target.move_right(),
-                    KeyCode::Home => target.move_home(),
-                    KeyCode::End => target.move_end(),
-                    KeyCode::Backspace => target.backspace(),
-                    KeyCode::Delete => target.delete(),
-                    KeyCode::Char(c) => target.insert_char(c),
-                    _ => {}
-                }
+                apply_text_key(key, target, false);
             }
         },
         ModalState::ProjectPicker {
@@ -645,27 +1050,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, runtime: &mut RuntimeCt
                         }
                     }
                 }
-                _ if *focus_input => match key.code {
-                    KeyCode::Left => path_input.move_left(),
-                    KeyCode::Right => path_input.move_right(),
-                    KeyCode::Home => path_input.move_home(),
-                    KeyCode::End => path_input.move_end(),
-                    KeyCode::Backspace => path_input.backspace(),
-                    KeyCode::Delete => path_input.delete(),
-                    KeyCode::Char(c) => path_input.insert_char(c),
-                    _ => {}
-                },
+                _ if *focus_input => apply_text_key(key, path_input, false),
                 _ => {}
             }
         }
     }
     Ok(())
-}
-
-fn switch_request_tab(state: &mut AppState, tab: RequestTab) {
-    state.apply_tab_buffer_to_request();
-    state.request_tab = tab;
-    state.sync_tab_buffer_from_request();
 }
 
 fn execute_action(
@@ -680,6 +1070,12 @@ fn execute_action(
     match action {
         PaletteAction::Quit => state.should_quit = true,
         PaletteAction::ShowHelp => state.modal = ModalState::Help,
+        PaletteAction::ToggleSidebar => {
+            state.show_sidebar = !state.show_sidebar;
+            if !state.show_sidebar && state.focus == FocusPane::Collections {
+                state.focus = FocusPane::Request;
+            }
+        }
         PaletteAction::OpenProject => {
             let cwd = runtime.store.root().to_path_buf();
             state.modal = ModalState::ProjectPicker {
@@ -735,7 +1131,7 @@ fn execute_action(
                 state.status_message = "Open or initialize a project first ('o')".to_string();
                 return Ok(());
             }
-            state.apply_tab_buffer_to_request();
+            state.apply_forms_to_request();
             if state.collections.is_empty() {
                 state.collections.push(Collection {
                     id: "default".to_string(),
@@ -759,22 +1155,29 @@ fn execute_action(
                 col.requests.push(state.current_request.clone());
             }
             runtime.store.save_collection(col)?;
-            state.status_message =
-                format!("Saved `{}` to `{}`", state.current_request.name, col.name);
+            state.status_message = format!("Saved `{}`", state.current_request.name);
         }
         PaletteAction::OpenExternalEditor => {
             disable_raw_mode()?;
-            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-            let edited = edit_in_external_editor(state.tab_editor_buf.as_str(), "json");
+            execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            )?;
+            let edited = edit_in_external_editor(state.body_buf.as_str(), "json");
             enable_raw_mode()?;
-            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+            execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableMouseCapture
+            )?;
             terminal.clear()?;
 
             match edited {
                 Ok(content) => {
-                    state.tab_editor_buf.set_text(content);
-                    state.apply_tab_buffer_to_request();
-                    state.status_message = "Updated from external editor".to_string();
+                    state.body_buf.set_text(content);
+                    state.apply_forms_to_request();
+                    state.status_message = "Updated body from $EDITOR".to_string();
                 }
                 Err(e) => {
                     state.status_message = format!("Editor error: {e}");
@@ -785,11 +1188,11 @@ fn execute_action(
             if let Some(cancel) = active_cancel.take() {
                 cancel.cancel();
                 state.is_loading = false;
-                state.status_message = "Request cancelled".to_string();
+                state.status_message = "Cancelled".to_string();
             }
         }
         PaletteAction::SendRequest => {
-            state.apply_tab_buffer_to_request();
+            state.apply_forms_to_request();
             let mut ctx = VariableContext::new();
             let mut resolved_secrets = Vec::new();
             if let Some(env) = state.active_environment() {

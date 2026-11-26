@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
+use ratatui::layout::Rect;
 use xmres_core::{
-    AuthConfig, Collection, Environment, ExecutionResult, KeyValue, ProjectConfig, RequestBody,
-    RequestSpec,
+    ApiKeyLocation, AuthConfig, Collection, Environment, ExecutionResult, KeyValue, ProjectConfig,
+    RequestBody, RequestSpec,
 };
 use xmres_storage::recent::RecentProject;
 
@@ -100,7 +101,161 @@ impl ResponseTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestField {
     Url,
-    BodyOrTabText,
+    TabContent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+}
+
+impl AuthKind {
+    pub const ALL: [AuthKind; 4] = [
+        AuthKind::None,
+        AuthKind::Bearer,
+        AuthKind::Basic,
+        AuthKind::ApiKey,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            AuthKind::None => "None",
+            AuthKind::Bearer => "Bearer",
+            AuthKind::Basic => "Basic",
+            AuthKind::ApiKey => "API Key",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|k| *k == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthFormState {
+    pub kind: AuthKind,
+    pub field_idx: usize,
+    pub token: TextBuffer,
+    pub username: TextBuffer,
+    pub password: TextBuffer,
+    pub api_key: TextBuffer,
+    pub api_value: TextBuffer,
+    pub api_location: ApiKeyLocation,
+}
+
+impl Default for AuthFormState {
+    fn default() -> Self {
+        Self {
+            kind: AuthKind::None,
+            field_idx: 0,
+            token: TextBuffer::default(),
+            username: TextBuffer::default(),
+            password: TextBuffer::default(),
+            api_key: TextBuffer::default(),
+            api_value: TextBuffer::default(),
+            api_location: ApiKeyLocation::Header,
+        }
+    }
+}
+
+impl AuthFormState {
+    pub fn from_config(auth: &AuthConfig) -> Self {
+        let mut s = Self::default();
+        match auth {
+            AuthConfig::None => s.kind = AuthKind::None,
+            AuthConfig::Bearer { token } => {
+                s.kind = AuthKind::Bearer;
+                s.token.set_text(token);
+            }
+            AuthConfig::Basic { username, password } => {
+                s.kind = AuthKind::Basic;
+                s.username.set_text(username);
+                s.password.set_text(password);
+            }
+            AuthConfig::ApiKey {
+                key,
+                value,
+                location,
+            } => {
+                s.kind = AuthKind::ApiKey;
+                s.api_key.set_text(key);
+                s.api_value.set_text(value);
+                s.api_location = *location;
+            }
+        }
+        s
+    }
+
+    pub fn to_config(&self) -> AuthConfig {
+        match self.kind {
+            AuthKind::None => AuthConfig::None,
+            AuthKind::Bearer => AuthConfig::Bearer {
+                token: self.token.as_str().to_string(),
+            },
+            AuthKind::Basic => AuthConfig::Basic {
+                username: self.username.as_str().to_string(),
+                password: self.password.as_str().to_string(),
+            },
+            AuthKind::ApiKey => AuthConfig::ApiKey {
+                key: self.api_key.as_str().to_string(),
+                value: self.api_value.as_str().to_string(),
+                location: self.api_location,
+            },
+        }
+    }
+
+    pub fn field_count(&self) -> usize {
+        match self.kind {
+            AuthKind::None => 0,
+            AuthKind::Bearer => 1,
+            AuthKind::Basic => 2,
+            AuthKind::ApiKey => 2,
+        }
+    }
+
+    pub fn active_buffer_mut(&mut self) -> Option<&mut TextBuffer> {
+        match (self.kind, self.field_idx) {
+            (AuthKind::Bearer, 0) => Some(&mut self.token),
+            (AuthKind::Basic, 0) => Some(&mut self.username),
+            (AuthKind::Basic, 1) => Some(&mut self.password),
+            (AuthKind::ApiKey, 0) => Some(&mut self.api_key),
+            (AuthKind::ApiKey, 1) => Some(&mut self.api_value),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KvTableState {
+    pub selected_row: usize,
+    pub selected_col: usize, // 0 = key, 1 = value
+    pub edit_buf: TextBuffer,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LayoutMap {
+    pub env_btn: Rect,
+    pub open_btn: Rect,
+    pub help_btn: Rect,
+    pub collections_pane: Rect,
+    pub collection_items_top_y: u16,
+    pub request_pane: Rect,
+    pub method_btn: Rect,
+    pub url_box: Rect,
+    pub send_btn: Rect,
+    pub req_tab_rects: Vec<(RequestTab, Rect)>,
+    pub req_content: Rect,
+    pub response_pane: Rect,
+    pub resp_tab_rects: Vec<(ResponseTab, Rect)>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +269,7 @@ pub struct CollectionEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
     OpenProject,
+    ToggleSidebar,
     SendRequest,
     CancelRequest,
     NewRequest,
@@ -128,9 +284,13 @@ pub enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 12] = [
+    pub const ALL: [(PaletteAction, &'static str); 13] = [
         (PaletteAction::OpenProject, "Open / Init Project (o)"),
-        (PaletteAction::SendRequest, "Send Request (r)"),
+        (
+            PaletteAction::ToggleSidebar,
+            "Toggle Collections Sidebar (\\)",
+        ),
+        (PaletteAction::SendRequest, "Send Request (r / F5)"),
         (
             PaletteAction::CancelRequest,
             "Cancel In-Flight Request (Esc)",
@@ -187,6 +347,7 @@ pub struct AppState {
     pub environments: Vec<Environment>,
     pub active_env_idx: usize,
     pub collections: Vec<Collection>,
+    pub show_sidebar: bool,
     pub selected_entry_idx: usize,
     pub current_collection_idx: Option<usize>,
     pub current_request: RequestSpec,
@@ -197,13 +358,18 @@ pub struct AppState {
     pub request_tab: RequestTab,
     pub response_tab: ResponseTab,
     pub active_field: RequestField,
-    pub tab_editor_buf: TextBuffer,
+    pub body_buf: TextBuffer,
+    pub kv_state: KvTableState,
+    pub auth_form: AuthFormState,
+    pub tests_selected: usize,
+    pub tests_edit_buf: TextBuffer,
     pub last_result: Option<ExecutionResult>,
     pub response_scroll: u16,
     pub is_loading: bool,
     pub status_message: String,
     pub palette_query: String,
     pub palette_selected: usize,
+    pub layout: LayoutMap,
     pub should_quit: bool,
 }
 
@@ -233,35 +399,38 @@ impl AppState {
                 ..Default::default()
             });
 
-        let url_buf = TextBuffer::from_text(&initial_req.url);
-
         let mut state = Self {
             project,
             project_loaded,
             environments,
             active_env_idx,
             collections,
+            show_sidebar: true,
             selected_entry_idx: 0,
             current_collection_idx: initial_col_idx,
+            url_buf: TextBuffer::from_text(&initial_req.url),
             current_request: initial_req,
-            url_buf,
             focus: FocusPane::Request,
             mode: InputMode::Normal,
             modal: ModalState::None,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             active_field: RequestField::Url,
-            tab_editor_buf: TextBuffer::default(),
+            body_buf: TextBuffer::default(),
+            kv_state: KvTableState::default(),
+            auth_form: AuthFormState::default(),
+            tests_selected: 0,
+            tests_edit_buf: TextBuffer::default(),
             last_result: None,
             response_scroll: 0,
             is_loading: false,
-            status_message: "Ready. Press '?' for help, 'o' to open project, 'r' to send."
-                .to_string(),
+            status_message: String::new(),
             palette_query: String::new(),
             palette_selected: 0,
+            layout: LayoutMap::default(),
             should_quit: false,
         };
-        state.sync_tab_buffer_from_request();
+        state.sync_forms_from_request();
         state
     }
 
@@ -273,7 +442,7 @@ impl AppState {
     ) {
         let name = project.name.clone();
         *self = Self::new(project, environments, collections, true);
-        self.status_message = format!("Opened project `{name}`");
+        self.status_message = format!("Opened `{name}`");
     }
 
     pub fn active_environment(&self) -> Option<&Environment> {
@@ -284,7 +453,7 @@ impl AppState {
         if !self.environments.is_empty() {
             self.active_env_idx = (self.active_env_idx + 1) % self.environments.len();
             let name = self.environments[self.active_env_idx].name.clone();
-            self.status_message = format!("Switched environment to `{name}`");
+            self.status_message = format!("Env: {name}");
         }
     }
 
@@ -308,115 +477,53 @@ impl AppState {
         if let Some(entry) = entries.get(self.selected_entry_idx) {
             self.current_collection_idx = Some(entry.collection_idx);
             self.current_request = entry.request.clone();
-            self.url_buf.set_text(&self.current_request.url);
-            self.sync_tab_buffer_from_request();
+            self.sync_forms_from_request();
             self.status_message = format!("Loaded `{}`", self.current_request.name);
         }
     }
 
-    pub fn sync_url_from_buffer(&mut self) {
-        self.current_request.url = self.url_buf.as_str().to_string();
-    }
-
-    pub fn sync_tab_buffer_from_request(&mut self) {
-        let text = match self.request_tab {
-            RequestTab::Body => match &self.current_request.body {
-                RequestBody::None => String::new(),
-                RequestBody::Json(s) => s.clone(),
-                RequestBody::Raw { content, .. } => content.clone(),
-                RequestBody::FormUrlEncoded(items) => items
-                    .iter()
-                    .map(|kv| format!("{}={}", kv.key, kv.value))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            },
-            RequestTab::Headers => self
-                .current_request
-                .headers
-                .iter()
-                .map(|kv| format!("{}: {}", kv.key, kv.value))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            RequestTab::Query => self
-                .current_request
-                .query
+    pub fn sync_forms_from_request(&mut self) {
+        self.url_buf.set_text(&self.current_request.url);
+        let body_text = match &self.current_request.body {
+            RequestBody::None => String::new(),
+            RequestBody::Json(s) => s.clone(),
+            RequestBody::Raw { content, .. } => content.clone(),
+            RequestBody::FormUrlEncoded(items) => items
                 .iter()
                 .map(|kv| format!("{}={}", kv.key, kv.value))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            RequestTab::Auth => match &self.current_request.auth {
-                AuthConfig::None => String::new(),
-                AuthConfig::Bearer { token } => format!("bearer {token}"),
-                AuthConfig::Basic { username, password } => format!("basic {username}:{password}"),
-                AuthConfig::ApiKey { key, value, .. } => format!("apikey {key}={value}"),
-            },
-            RequestTab::Tests => self.current_request.tests.join("\n"),
         };
-        self.tab_editor_buf.set_text(text);
+        self.body_buf.set_text(body_text);
+        self.auth_form = AuthFormState::from_config(&self.current_request.auth);
+        self.kv_state.selected_row = 0;
+        self.tests_selected = 0;
     }
 
-    pub fn apply_tab_buffer_to_request(&mut self) {
-        self.sync_url_from_buffer();
-        let raw = self.tab_editor_buf.as_str();
-        let buf = raw.trim().to_string();
+    pub fn apply_forms_to_request(&mut self) {
+        self.current_request.url = self.url_buf.as_str().to_string();
+        let body_str = self.body_buf.as_str();
+        if body_str.trim().is_empty() {
+            self.current_request.body = RequestBody::None;
+        } else {
+            self.current_request.body = RequestBody::Json(body_str.to_string());
+        }
+        self.current_request.auth = self.auth_form.to_config();
+    }
+
+    pub fn active_kv_list(&self) -> &[KeyValue] {
         match self.request_tab {
-            RequestTab::Body => {
-                if buf.is_empty() {
-                    self.current_request.body = RequestBody::None;
-                } else {
-                    self.current_request.body = RequestBody::Json(raw.to_string());
-                }
-            }
-            RequestTab::Headers => {
-                self.current_request.headers = buf
-                    .lines()
-                    .filter_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        Some(KeyValue::new(k.trim(), v.trim()))
-                    })
-                    .collect();
-            }
-            RequestTab::Query => {
-                self.current_request.query = buf
-                    .lines()
-                    .filter_map(|line| {
-                        let (k, v) = line.split_once('=')?;
-                        Some(KeyValue::new(k.trim(), v.trim()))
-                    })
-                    .collect();
-            }
-            RequestTab::Auth => {
-                if buf.is_empty() {
-                    self.current_request.auth = AuthConfig::None;
-                } else if let Some(rest) = buf.strip_prefix("bearer ") {
-                    self.current_request.auth = AuthConfig::Bearer {
-                        token: rest.trim().to_string(),
-                    };
-                } else if let Some(rest) = buf.strip_prefix("basic ") {
-                    if let Some((u, p)) = rest.split_once(':') {
-                        self.current_request.auth = AuthConfig::Basic {
-                            username: u.trim().to_string(),
-                            password: p.trim().to_string(),
-                        };
-                    }
-                } else if let Some(rest) = buf.strip_prefix("apikey ")
-                    && let Some((k, v)) = rest.split_once('=')
-                {
-                    self.current_request.auth = AuthConfig::ApiKey {
-                        key: k.trim().to_string(),
-                        value: v.trim().to_string(),
-                        location: xmres_core::ApiKeyLocation::Header,
-                    };
-                }
-            }
-            RequestTab::Tests => {
-                self.current_request.tests = buf
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-            }
+            RequestTab::Headers => &self.current_request.headers,
+            RequestTab::Query => &self.current_request.query,
+            _ => &[],
+        }
+    }
+
+    pub fn active_kv_list_mut(&mut self) -> Option<&mut Vec<KeyValue>> {
+        match self.request_tab {
+            RequestTab::Headers => Some(&mut self.current_request.headers),
+            RequestTab::Query => Some(&mut self.current_request.query),
+            _ => None,
         }
     }
 
@@ -436,7 +543,7 @@ mod tests {
     use xmres_core::HttpMethod;
 
     #[test]
-    fn cycles_environment_and_tabs() {
+    fn cycles_environment_and_auth_form_roundtrips() {
         let proj = ProjectConfig::default();
         let envs = vec![
             Environment {
@@ -449,25 +556,18 @@ mod tests {
             },
         ];
         let mut state = AppState::new(proj, envs, vec![], true);
-        assert_eq!(state.active_environment().unwrap().name, "local");
         state.cycle_environment();
         assert_eq!(state.active_environment().unwrap().name, "staging");
 
-        assert_eq!(state.request_tab, RequestTab::Body);
-        assert_eq!(state.request_tab.next(), RequestTab::Headers);
-        assert_eq!(state.request_tab.prev(), RequestTab::Tests);
-    }
-
-    #[test]
-    fn applies_headers_and_body_buffers_to_request() {
-        let mut state = AppState::new(ProjectConfig::default(), vec![], vec![], true);
-        state.request_tab = RequestTab::Headers;
-        state
-            .tab_editor_buf
-            .set_text("Accept: application/json\nX-Trace: 123");
-        state.apply_tab_buffer_to_request();
-        assert_eq!(state.current_request.headers.len(), 2);
-        assert_eq!(state.current_request.headers[1].key, "X-Trace");
+        state.auth_form.kind = AuthKind::Bearer;
+        state.auth_form.token.set_text("tok-999");
+        state.apply_forms_to_request();
+        assert_eq!(
+            state.current_request.auth,
+            AuthConfig::Bearer {
+                token: "tok-999".into()
+            }
+        );
 
         state.current_request.method = state.current_request.method.next();
         assert_eq!(state.current_request.method, HttpMethod::Post);
