@@ -2,6 +2,10 @@
 
 A fast, keyboard-first API engineering toolkit for exploring, testing, debugging, and automating HTTP APIs from the terminal.
 
+## Requirements
+
+- Rust toolchain **1.85+** (Rust Edition 2024)
+
 ## Quick Start
 
 ```bash
@@ -89,3 +93,8 @@ xmres history --search users
 - `crates/app` — Shared `WorkspaceService` & `Workflow` runner used by both CLI and TUI
 - `crates/cli` — `clap` CLI automation interface
 - `crates/tui` — Modular `ratatui` + `crossterm` interactive terminal UI
+
+## Changelog & License
+
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- Licensed under the [MIT License](LICENSE)
