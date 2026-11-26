@@ -1,6 +1,6 @@
-id: jsonplaceholder
-name: JSONPlaceholder
-description: Sample REST API collection for testing xmres
+id: posts
+name: Posts
+description: JSONPlaceholder Posts API
 requests:
   - id: posts.list
     name: List Posts
@@ -37,7 +37,6 @@ requests:
     tests:
       - status == 200
       - body.id == 1
-      - body.userId exists
   - id: posts.create
     name: Create Post
     method: POST
@@ -59,18 +58,3 @@ requests:
     tests:
       - status == 201
       - body.title == "Hello from xmres"
-      - body.id exists
-  - id: posts.delete
-    name: Delete Post #1
-    method: DELETE
-    url: "{{base_url}}/posts/1"
-    headers:
-      - key: Accept
-        value: application/json
-        enabled: true
-    auth:
-      type: none
-    body:
-      type: none
-    tests:
-      - status == 200

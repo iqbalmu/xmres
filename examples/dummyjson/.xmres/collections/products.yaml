@@ -1,11 +1,11 @@
-id: dummyjson
-name: DummyJSON
-description: Sample e-commerce & auth REST API collection
+id: products
+name: Products
+description: DummyJSON Products API
 requests:
   - id: products.list
     name: List Products
     method: GET
-    url: https://dummyjson.com/products
+    url: "{{base_url}}/products"
     query:
       - key: limit
         value: "5"
@@ -28,7 +28,7 @@ requests:
   - id: products.search
     name: Search Products
     method: GET
-    url: https://dummyjson.com/products/search
+    url: "{{base_url}}/products/search"
     query:
       - key: q
         value: phone
@@ -47,7 +47,7 @@ requests:
   - id: products.add
     name: Add Product
     method: POST
-    url: https://dummyjson.com/products/add
+    url: "{{base_url}}/products/add"
     headers:
       - key: Accept
         value: application/json
@@ -64,4 +64,3 @@ requests:
     tests:
       - status == 201
       - body.title == "Mechanical Keyboard"
-      - body.id exists

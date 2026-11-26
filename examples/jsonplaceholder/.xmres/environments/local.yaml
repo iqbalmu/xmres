@@ -1,4 +1,4 @@
-name: jsonplaceholder
+name: local
 variables:
   base_url: https://jsonplaceholder.typicode.com
 secrets: {}

@@ -1,0 +1,4 @@
+name: local
+variables:
+  base_url: https://dummyjson.com
+secrets: {}

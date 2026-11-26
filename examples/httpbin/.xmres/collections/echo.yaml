@@ -1,11 +1,11 @@
-id: httpbin
-name: HTTPBin
-description: Sample collection for headers, query, auth, and echo testing
+id: echo
+name: Echo
+description: HTTPBin echo & headers testing
 requests:
   - id: anything.echo
     name: Echo Request
     method: POST
-    url: https://httpbin.org/anything
+    url: "{{base_url}}/anything"
     query:
       - key: source
         value: xmres
@@ -30,3 +30,18 @@ requests:
       - status == 200
       - body.args.source == "xmres"
       - body.json.tool == "xmres"
+  - id: headers.inspect
+    name: Inspect Headers
+    method: GET
+    url: "{{base_url}}/headers"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.headers exists

@@ -1,4 +1,0 @@
-name: demo-api
-version: "1"
-default_environment: jsonplaceholder
-timeout_ms: 15000

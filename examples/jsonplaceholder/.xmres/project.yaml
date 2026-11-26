@@ -1,0 +1,4 @@
+name: jsonplaceholder-api
+version: "1"
+default_environment: local
+timeout_ms: 15000

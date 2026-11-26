@@ -15,7 +15,7 @@ xmres init
 xmres
 
 # Or open a specific project directory directly
-xmres open ./examples/demo
+xmres open ./examples/jsonplaceholder
 ```
 
 ## CLI Usage
