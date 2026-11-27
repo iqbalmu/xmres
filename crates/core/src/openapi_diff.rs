@@ -95,7 +95,7 @@ pub fn diff_openapi(old: &OpenAPI, new: &OpenAPI) -> ApiDiffReport {
     }
 }
 
-fn collect_operations<'a>(spec: &'a OpenAPI) -> BTreeMap<(String, HttpMethod), &'a Operation> {
+fn collect_operations(spec: &OpenAPI) -> BTreeMap<(String, HttpMethod), &Operation> {
     let mut map = BTreeMap::new();
     for (path, item_ref) in &spec.paths.paths {
         let Some(item) = resolve_path_item(spec, item_ref) else {

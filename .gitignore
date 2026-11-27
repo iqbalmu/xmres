@@ -5,5 +5,5 @@ Cargo.lock
 .DS_Store
 .xmres/history/
 .xmres/.secrets.local
-.xmres/*.db
-.xmres/*.db-*
+**/.xmres/*.db
+**/.xmres/*.db-*

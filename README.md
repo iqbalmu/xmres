@@ -26,8 +26,15 @@ xmres --no-color --project ./examples/jsonplaceholder
 ## CLI Usage
 
 ```bash
-# Import an OpenAPI 3.0 or 3.1 YAML/JSON specification (resolves $ref, schemas, auth)
-xmres import openapi ./openapi.yaml --collection api
+# Import an OpenAPI 3.0 or 3.1 YAML/JSON specification (resolves $ref, schemas, auth; --link attaches spec to project.yaml)
+xmres import openapi ./openapi.yaml --collection api --link
+
+# Validate responses against a linked or explicit OpenAPI 3.0/3.1 contract
+xmres validate --env local
+xmres validate users.list --spec ./openapi.yaml --json
+
+# Compare two OpenAPI specs for breaking / non-breaking / unknown changes
+xmres diff ./openapi-v1.yaml ./openapi-v2.yaml --fail-on-breaking
 
 # Import a cURL command (inline, @file, or --stdin)
 xmres import curl "curl -X POST https://api.example.com/users -H 'Authorization: Bearer tok' -d '{\"name\":\"Ada\"}'" --collection api
@@ -40,20 +47,23 @@ xmres request users.list --env local --var page=2
 xmres request users.list --curl
 xmres request users.list --curl --show-secrets
 
-# Run assertion tests in CI (exits non-zero on failure)
+# Run assertion tests in CI (supports --format text|json|junit; exits non-zero on failure)
 xmres test --env local --json
+xmres test --env local --format junit > test-results.xml
 
 # Run a chained multi-step workflow (.xmres/workflows/<id>.yaml)
 xmres workflow list
-xmres run auth-flow --env local --var email=ada@example.com --json
+xmres run auth-flow --env local --var email=ada@example.com --format junit
 
 # Store a secret safely via hidden prompt or --stdin (in .xmres/.secrets.local or OS keyring)
 xmres secret set local api_token
 printf '%s' "$API_TOKEN" | xmres secret set local api_token --stdin --keyring
 
-# View or search masked execution history
+# View, search, compare, or clear masked execution history
 xmres history --limit 20
 xmres history --search users
+xmres history --compare <id1> <id2>
+xmres history --clear
 ```
 
 ## Dynamic Variables, Chaining & HTTP Controls
@@ -81,7 +91,9 @@ xmres history --search users
 | `o` / `[` `]` / `Alt+1..9` | Open Project / Switch open Project tabs (`Ctrl+W` in Normal closes tab) |
 | `s` / `Ctrl+S` | Save current request |
 | `n` / `R` / `d` | New request / Rename / Delete selected request |
-| `Ctrl+P` / `?` / `q` | Command Palette / Scrollable Help / Quit (with unsaved changes guard) |
+| `Enter` / `Space` / `Y` | Collapse/expand JSON node or copy JSONPath (in Response `Body`) |
+| `m` / `c` (in History) | Pin History entry `A` / Compare `A` vs `B` (or vs current response) |
+| `Ctrl+P` / `?` / `q` | Command Palette (incl. OpenAPI Explorer & Spec Diff) / Help / Quit |
 
 ## Workspace Structure
 

@@ -5,6 +5,23 @@ All notable changes to `xmres` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-27
+
+### Added
+
+- **OpenAPI Contract Validation & API Diff (`xmres-core`, `xmres-app`, `xmres-cli`, `xmres-tui`)**
+  - Deterministic OpenAPI 3.0 / 3.1 response contract validator (`xmres validate` and automatic validation when `openapi_spec` is linked in `.xmres/project.yaml` via `xmres import openapi --link`).
+  - Semantic OpenAPI spec diff (`xmres diff <old> <new> [--json] [--fail-on-breaking]`) classifying `breaking`, `non_breaking`, and `unknown` changes, plus TUI **OpenAPI Spec Diff** modal via Command Palette.
+  - Interactive **OpenAPI Explorer** modal in TUI (`Ctrl+P` → `OpenAPI Explorer`) to browse/filter spec endpoints and load request templates directly into the editor.
+- **Response Compare, Collapsible JSON & Richer Timing**
+  - Structural JSON diff engine (`xmres history --compare <id1> <id2>`) and TUI **Response Compare** modal supporting both History-vs-Current (`c`) and pinned History A-vs-B (`m` then `c`).
+  - Collapsible JSON objects/arrays (`Enter` / `Space`) and copy JSONPath (`Y`) in the TUI Response `Body` viewer.
+  - `TimingBreakdown` (`dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`, `download_ms`, `total_ms`) with a dedicated TUI Response **Timing** tab waterfall view.
+- **JUnit CI Output, History Retention & OAuth 2.0**
+  - JUnit XML report output (`--format text|json|junit`) on both `xmres test` and `xmres run`.
+  - Automatic history retention pruning (`500` most recent runs) and `xmres history --clear`.
+  - `AuthConfig::OAuth2` supporting `client_credentials` (with in-memory token caching), `authorization_code` (+ PKCE S256 & local `127.0.0.1` loopback callback), `refresh_token` auto-refresh, session secret sanitization, and TUI Auth form editing.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
@@ -30,4 +47,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CLI commands: `init`, `request` (`--curl`, `--show-secrets`, `--var`, `--json`), `test`, `run`, `workflow list`, `import openapi|curl`, `history`, `secret set` (with hidden prompt / `--stdin`), and `env` CRUD.
   - Secret resolution (`Env` → OS `Keyring` → atomic `0600` `.xmres/.secrets.local`), multi-variant secret masking (raw, URL-encoded, Base64) across `--curl`, CLI output, TUI status bar, and SQLite WAL history, plus session credential sanitization and storage path-traversal validation.
 
+[0.2.0]: https://github.com/iqbalmu/xmres/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/iqbalmu/xmres/releases/tag/v0.1.0
