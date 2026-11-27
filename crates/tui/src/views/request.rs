@@ -571,6 +571,68 @@ fn draw_auth_tab(
                 Span::styled(format!("{loc} (press 'x' to toggle)"), theme.muted_style()),
             ]));
         }
+        AuthKind::OAuth2 => {
+            let grant_label = match state.tab().auth_form.oauth_grant {
+                xmres_core::OAuth2GrantType::ClientCredentials => "client_credentials",
+                xmres_core::OAuth2GrantType::AuthorizationCode => "authorization_code (+PKCE)",
+            };
+            lines.push(Line::from(vec![
+                Span::styled("Grant Type  : ", Style::default().fg(theme.accent)),
+                Span::styled(format!("{grant_label} (press 'x' to toggle)"), theme.muted_style()),
+            ]));
+            lines.push(render_form_field(
+                "Token URL   ",
+                &state.tab().auth_form.oauth_token_url,
+                state.tab().auth_form.field_idx == 0,
+                editing && state.tab().auth_form.field_idx == 0,
+                field_max,
+                false,
+                theme,
+            ));
+            lines.push(render_form_field(
+                "Auth URL    ",
+                &state.tab().auth_form.oauth_auth_url,
+                state.tab().auth_form.field_idx == 1,
+                editing && state.tab().auth_form.field_idx == 1,
+                field_max,
+                false,
+                theme,
+            ));
+            lines.push(render_form_field(
+                "Client ID   ",
+                &state.tab().auth_form.oauth_client_id,
+                state.tab().auth_form.field_idx == 2,
+                editing && state.tab().auth_form.field_idx == 2,
+                field_max,
+                false,
+                theme,
+            ));
+            let masked = !reveal
+                && !state
+                    .tab()
+                    .auth_form
+                    .oauth_client_secret
+                    .as_str()
+                    .contains("{{");
+            lines.push(render_form_field(
+                "Client Sec. ",
+                &state.tab().auth_form.oauth_client_secret,
+                state.tab().auth_form.field_idx == 3,
+                editing && state.tab().auth_form.field_idx == 3,
+                field_max,
+                masked,
+                theme,
+            ));
+            lines.push(render_form_field(
+                "Scope       ",
+                &state.tab().auth_form.oauth_scope,
+                state.tab().auth_form.field_idx == 4,
+                editing && state.tab().auth_form.field_idx == 4,
+                field_max,
+                false,
+                theme,
+            ));
+        }
     }
 
     frame.render_widget(Paragraph::new(lines), chunks[1]);

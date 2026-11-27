@@ -12,19 +12,24 @@ use crate::model::{
     RequestSpec,
 };
 
+/// Parses an OpenAPI 3.0 or 3.1 (YAML or JSON) document into `openapiv3::OpenAPI`.
+pub fn parse_openapi(raw: &str) -> Result<OpenAPI> {
+    let mut doc_val: Value = serde_yaml_ng::from_str(raw)
+        .map_err(|e| CoreError::OpenApiImport(format!("failed to parse YAML/JSON: {e}")))?;
+
+    normalize_openapi_31_if_needed(&mut doc_val);
+
+    serde_json::from_value(doc_val)
+        .map_err(|e| CoreError::OpenApiImport(format!("failed to parse OpenAPI spec: {e}")))
+}
+
 /// Imports an OpenAPI 3.0 or 3.1 (YAML or JSON) document into an `xmres` `Collection`.
 ///
 /// Resolves `$ref` entries (PathItems, Parameters, RequestBodies, Schemas, SecuritySchemes),
 /// merges path-level shared parameters, converts `{param}` templates to `{{param}}`,
 /// synthesizes example/schema bodies, detects auth schemes, and deduplicates request IDs.
 pub fn import_openapi(raw: &str, collection_id: &str) -> Result<Collection> {
-    let mut doc_val: Value = serde_yaml_ng::from_str(raw)
-        .map_err(|e| CoreError::OpenApiImport(format!("failed to parse YAML/JSON: {e}")))?;
-
-    normalize_openapi_31_if_needed(&mut doc_val);
-
-    let spec: OpenAPI = serde_json::from_value(doc_val)
-        .map_err(|e| CoreError::OpenApiImport(format!("failed to parse OpenAPI spec: {e}")))?;
+    let spec = parse_openapi(raw)?;
 
     let base_url = spec
         .servers

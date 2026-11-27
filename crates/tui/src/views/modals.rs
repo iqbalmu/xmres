@@ -32,6 +32,8 @@ pub fn draw_modals(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
             draw_confirm_unsaved_modal(frame, &request_name, theme)
         }
         ModalState::History { .. } => draw_history_modal(frame, state, theme),
+        ModalState::ApiDiff { .. } => draw_api_diff_modal(frame, state, theme),
+        ModalState::ResponseCompare { .. } => draw_response_compare_modal(frame, state, theme),
         ModalState::Help { scroll } => draw_help_modal(frame, scroll, theme),
     }
 }
@@ -567,10 +569,268 @@ fn draw_history_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
 
     frame.render_widget(
         Paragraph::new(
-            " j/k: Select  •  Enter: Load & Replay  •  l: Load URL  •  /: Search  •  PgUp/Dn: Scroll Details  •  Esc: Close",
+            " j/k: Select  •  Enter: Load & Replay  •  l: Load URL  •  c: Compare w/ Current  •  /: Search  •  Esc: Close",
         )
         .style(theme.muted_style()),
         vchunks[2],
+    );
+}
+
+fn draw_api_diff_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
+    let ModalState::ApiDiff {
+        old_path,
+        new_path,
+        active_field,
+        editing,
+        report,
+        error,
+        scroll,
+    } = &state.modal
+    else {
+        return;
+    };
+
+    let area = centered_rect_clamped(86, 82, 58, 16, frame.area());
+    state.layout.modal_outer = area;
+    frame.render_widget(Clear, area);
+
+    let mode = if *editing { "EDIT" } else { "VIEW" };
+    let outer = modal_block(format!(" OpenAPI Spec Diff [{mode}] "), theme.modal_border_style());
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    for (idx, (label, buf, rect)) in [
+        ("Old Spec Path", old_path, chunks[0]),
+        ("New Spec Path", new_path, chunks[1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let focused = *editing && *active_field == idx;
+        let blk = modal_block(format!(" {label} "), theme.border_style(focused));
+        let b_inner = blk.inner(rect);
+        frame.render_widget(blk, rect);
+        let spans = render_inline_with_cursor(
+            buf,
+            focused,
+            b_inner.width.saturating_sub(1) as usize,
+            false,
+            theme,
+        );
+        frame.render_widget(Paragraph::new(Line::from(spans)), b_inner);
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(theme.danger),
+        )));
+    } else if let Some(rep) = report {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("Version {} -> {}  ", rep.old_version, rep.new_version),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} breaking  ", rep.breaking_count),
+                Style::default().fg(theme.danger),
+            ),
+            Span::styled(
+                format!("{} non-breaking  ", rep.non_breaking_count),
+                Style::default().fg(theme.success),
+            ),
+            Span::styled(
+                format!("{} unknown", rep.unknown_count),
+                Style::default().fg(theme.warning),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        for c in &rep.changes {
+            let (mark, col) = match c.severity {
+                xmres_core::openapi_diff::ChangeSeverity::Breaking => ("✗ BREAKING ", theme.danger),
+                xmres_core::openapi_diff::ChangeSeverity::Unknown => ("⚠ UNKNOWN  ", theme.warning),
+                xmres_core::openapi_diff::ChangeSeverity::NonBreaking => ("+ ADDED    ", theme.success),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(mark, Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} [{}] ", c.operation, c.path), theme.text_style()),
+                Span::styled(c.message.clone(), theme.muted_style()),
+            ]));
+        }
+        if rep.changes.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No differences detected between specs.",
+                theme.muted_style(),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Enter old & new OpenAPI YAML/JSON paths, then press Enter to diff.",
+            theme.muted_style(),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((*scroll, 0)),
+        chunks[2],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Tab", theme.accent_badge()),
+            Span::styled(" Switch Field  ", theme.muted_style()),
+            Span::styled("Enter", theme.accent_badge()),
+            Span::styled(" Run Diff  ", theme.muted_style()),
+            Span::styled("j/k", theme.accent_badge()),
+            Span::styled(" Scroll  ", theme.muted_style()),
+            Span::styled("Esc", theme.accent_badge()),
+            Span::styled(" Close", theme.muted_style()),
+        ])),
+        chunks[3],
+    );
+}
+
+fn draw_response_compare_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
+    let ModalState::ResponseCompare {
+        title,
+        report,
+        scroll,
+    } = &state.modal
+    else {
+        return;
+    };
+
+    let area = centered_rect_clamped(88, 82, 60, 16, frame.area());
+    state.layout.modal_outer = area;
+    frame.render_widget(Clear, area);
+
+    let outer = modal_block(format!(" {title} "), theme.modal_border_style());
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some((ls, rs)) = report.status_changed {
+        lines.push(Line::from(vec![
+            Span::styled("Status: ", Style::default().fg(theme.accent)),
+            Span::styled(format!("{ls:?} -> {rs:?}"), Style::default().fg(theme.warning)),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("Timing Δ: ", Style::default().fg(theme.accent)),
+        Span::styled(format!("{:+} ms  ", report.duration_diff_ms), theme.text_style()),
+        Span::styled("Size Δ: ", Style::default().fg(theme.accent)),
+        Span::styled(format!("{:+} B", report.size_diff_bytes), theme.text_style()),
+    ]));
+    lines.push(Line::from(""));
+
+    if !report.header_diffs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Header Differences:",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for h in &report.header_diffs {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", h.path), Style::default().fg(theme.warning)),
+                Span::styled(
+                    format!("{:?} -> {:?}", h.left, h.right),
+                    theme.muted_style(),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        if report.body_is_json {
+            "Structural JSON Body Diff:"
+        } else {
+            "Body Text Diff:"
+        },
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    if report.is_identical() {
+        lines.push(Line::from(Span::styled(
+            "  Responses are identical.",
+            Style::default().fg(theme.success),
+        )));
+    } else if report.body_is_json {
+        if report.body_diffs.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (JSON body is identical)",
+                theme.muted_style(),
+            )));
+        }
+        for d in &report.body_diffs {
+            let (tag, col) = match d.kind {
+                xmres_core::diff::DiffKind::Added => ("+ ", theme.success),
+                xmres_core::diff::DiffKind::Removed => ("- ", theme.danger),
+                xmres_core::diff::DiffKind::Changed => ("~ ", theme.warning),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {tag}"), Style::default().fg(col)),
+                Span::styled(format!("{}: ", d.path), theme.text_style()),
+                Span::styled(
+                    format!(
+                        "{} -> {}",
+                        d.left.as_deref().unwrap_or("<none>"),
+                        d.right.as_deref().unwrap_or("<none>")
+                    ),
+                    theme.muted_style(),
+                ),
+            ]));
+        }
+    } else if let Some(td) = &report.body_text_diff {
+        for l in td {
+            let col = if l.starts_with('+') {
+                theme.success
+            } else {
+                theme.danger
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {l}"),
+                Style::default().fg(col),
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((*scroll, 0)),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" j/k", theme.accent_badge()),
+            Span::styled(" Scroll  ", theme.muted_style()),
+            Span::styled("Esc", theme.accent_badge()),
+            Span::styled(" Close", theme.muted_style()),
+        ])),
+        chunks[1],
     );
 }
 

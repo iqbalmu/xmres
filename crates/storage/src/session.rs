@@ -100,6 +100,28 @@ fn sanitize_request_for_session(req: &mut RequestSpec) {
                 value.clear();
             }
         }
+        AuthConfig::OAuth2 {
+            client_secret,
+            refresh_token,
+            access_token,
+            ..
+        } => {
+            if !client_secret.is_empty() && !contains_template_var(client_secret) {
+                client_secret.clear();
+            }
+            if let Some(rt) = refresh_token
+                && !rt.is_empty()
+                && !contains_template_var(rt)
+            {
+                *refresh_token = None;
+            }
+            if let Some(at) = access_token
+                && !at.is_empty()
+                && !contains_template_var(at)
+            {
+                *access_token = None;
+            }
+        }
     }
 
     for h in &mut req.headers {

@@ -13,10 +13,12 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xmres_core::extract::extract_all;
+use xmres_core::openapi::parse_openapi;
+use xmres_core::openapi_contract::validate_response_against_spec;
 use xmres_core::testing::{Assertion, evaluate_assertions};
 use xmres_core::{
-    Environment, ExecutionResult, RequestSpec, StepOutcome, VariableContext, Workflow,
-    WorkflowRunResult, WorkflowStepResult, curl,
+    Environment, ExecutionResult, OpenAPI, ProjectConfig, RequestSpec, StepOutcome,
+    VariableContext, Workflow, WorkflowRunResult, WorkflowStepResult, curl,
 };
 use xmres_http_client::HttpTransport;
 use xmres_secrets::{CompositeSecretStore, SecretStore, mask_execution_result, mask_secrets};
@@ -118,6 +120,31 @@ impl WorkspaceService {
         self.store.root()
     }
 
+    /// Loads the OpenAPI spec linked in `.xmres/project.yaml` (`openapi_spec`), if configured.
+    pub fn load_project_openapi(&self, proj: &ProjectConfig) -> Result<Option<OpenAPI>> {
+        let Some(spec_path) = &proj.openapi_spec else {
+            return Ok(None);
+        };
+        let trimmed = spec_path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let path = Path::new(trimmed);
+        let full_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root().join(path)
+        };
+        let raw = std::fs::read_to_string(&full_path).map_err(|e| {
+            AppError::NotFound(format!(
+                "failed reading linked OpenAPI spec `{}`: {e}",
+                full_path.display()
+            ))
+        })?;
+        let spec = parse_openapi(&raw)?;
+        Ok(Some(spec))
+    }
+
     /// Builds a `VariableContext` from an environment's variables and resolved secrets.
     ///
     /// When `strict_env` is `true`, requesting an environment that does not exist returns an error.
@@ -205,6 +232,15 @@ impl WorkspaceService {
             .execute(&resolved, opts.default_timeout_ms, cancel)
             .await;
         result.assertions = evaluate_assertions(&resolved.tests, result.response.as_ref());
+
+        if let Some(resp) = &result.response
+            && let Ok(proj) = self.store().load_project()
+            && let Ok(Some(spec)) = self.load_project_openapi(&proj)
+        {
+            let report =
+                validate_response_against_spec(&spec, result.method, &result.resolved_url, resp);
+            result.assertions.extend(report.checks);
+        }
 
         let extracted = result
             .response
@@ -369,6 +405,15 @@ impl WorkspaceService {
                 .execute(&resolved, opts.default_timeout_ms, cancel.clone())
                 .await;
             result.assertions = evaluate_assertions(&resolved.tests, result.response.as_ref());
+
+        if let Some(resp) = &result.response
+            && let Ok(proj) = self.store().load_project()
+            && let Ok(Some(spec)) = self.load_project_openapi(&proj)
+        {
+            let report =
+                validate_response_against_spec(&spec, result.method, &result.resolved_url, resp);
+            result.assertions.extend(report.checks);
+        }
 
             if opts.record_history {
                 self.record_history_async(&result, &resolved_env.secret_values)
@@ -541,6 +586,7 @@ mod tests {
                         size_bytes: body.len(),
                         duration_ms: 12,
                         ttfb_ms: Some(5),
+                        timing: None,
                         truncated: false,
                         protocol: "HTTP/1.1".into(),
                         cookies: vec![],

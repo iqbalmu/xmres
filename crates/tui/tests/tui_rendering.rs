@@ -150,6 +150,7 @@ fn renders_response_ttfb_formatted_size_assertions_masked_curl_and_unicode_searc
             size_bytes: len,
             duration_ms: 95,
             ttfb_ms: Some(32),
+            timing: None,
             truncated: false,
             protocol: "HTTP/1.1".into(),
             cookies: vec![],

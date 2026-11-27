@@ -185,6 +185,7 @@ mod tests {
             size_bytes: 66,
             duration_ms: 88,
             ttfb_ms: Some(20),
+            timing: None,
             truncated: false,
             protocol: "HTTP/1.1".into(),
             cookies: vec!["sid=cookie-val-1; HttpOnly; Path=/".into()],

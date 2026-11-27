@@ -11,7 +11,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true
-serde_json.workspace = true

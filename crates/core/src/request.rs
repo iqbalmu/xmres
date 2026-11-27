@@ -74,6 +74,17 @@ pub fn normalize_request(req: &RequestSpec) -> NormalizedRequest {
             location: ApiKeyLocation::Query,
             ..
         } => {}
+        AuthConfig::OAuth2 {
+            access_token: Some(token),
+            ..
+        } => {
+            if !token.is_empty() && !has_header(&headers, "authorization") {
+                headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+            }
+        }
+        AuthConfig::OAuth2 {
+            access_token: None, ..
+        } => {}
     }
 
     let body = match &req.body {

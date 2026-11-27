@@ -301,6 +301,26 @@ pub fn execute_action(
         PaletteAction::ShowHelp => {
             state.modal = ModalState::Help { scroll: 0 };
         }
+        PaletteAction::DiffOpenApi => {
+            let default_old = state
+                .tab()
+                .project
+                .openapi_spec
+                .clone()
+                .unwrap_or_default();
+            state.modal = ModalState::ApiDiff {
+                old_path: TextBuffer::from_text(&default_old),
+                new_path: TextBuffer::default(),
+                active_field: if default_old.is_empty() { 0 } else { 1 },
+                editing: true,
+                report: None,
+                error: None,
+                scroll: 0,
+            };
+        }
+        PaletteAction::CompareResponse => {
+            execute_action(PaletteAction::OpenHistory, terminal, state, client, runtime, tx)?;
+        }
         PaletteAction::ToggleSidebar => {
             state.show_sidebar = !state.show_sidebar;
             if !state.show_sidebar && state.focus == FocusPane::Collections {

@@ -127,6 +127,39 @@ impl VariableContext {
                 value: self.interpolate(value)?,
                 location: *location,
             },
+            AuthConfig::OAuth2 {
+                grant_type,
+                token_url,
+                auth_url,
+                client_id,
+                client_secret,
+                scope,
+                refresh_token,
+                access_token,
+                use_pkce,
+            } => AuthConfig::OAuth2 {
+                grant_type: *grant_type,
+                token_url: self.interpolate(token_url)?,
+                auth_url: auth_url
+                    .as_deref()
+                    .map(|s| self.interpolate(s))
+                    .transpose()?,
+                client_id: self.interpolate(client_id)?,
+                client_secret: self.interpolate(client_secret)?,
+                scope: scope
+                    .as_deref()
+                    .map(|s| self.interpolate(s))
+                    .transpose()?,
+                refresh_token: refresh_token
+                    .as_deref()
+                    .map(|s| self.interpolate(s))
+                    .transpose()?,
+                access_token: access_token
+                    .as_deref()
+                    .map(|s| self.interpolate(s))
+                    .transpose()?,
+                use_pkce: *use_pkce,
+            },
         };
 
         resolved.body = match &req.body {

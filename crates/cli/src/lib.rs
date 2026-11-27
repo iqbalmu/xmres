@@ -5,15 +5,22 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio_util::sync::CancellationToken;
 use xmres_app::{ExecuteOptions, WorkspaceService};
 use xmres_core::{
-    Collection, Environment, ExecutionResult, StepOutcome, WorkflowRunResult, curl_import,
-    format_bytes, openapi,
+    Collection, Environment, ExecutionResult, StepOutcome, WorkflowRunResult, curl_import, diff,
+    format_bytes, junit, openapi, openapi_contract, openapi_diff,
 };
 use xmres_http_client::HttpClient;
 use xmres_storage::history::HistoryStore;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+    Junit,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,7 +76,14 @@ enum Commands {
         env: Option<String>,
         #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
         vars: Vec<String>,
-        #[arg(long, help = "Output masked test results as JSON")]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = OutputFormat::Text,
+            help = "Output format (text, json, junit)"
+        )]
+        format: OutputFormat,
+        #[arg(long, help = "Output masked test results as JSON (alias for --format json)")]
         json: bool,
     },
     /// Execute a sequential workflow defined under .xmres/workflows/<id>.yaml
@@ -80,7 +94,14 @@ enum Commands {
         env: Option<String>,
         #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
         vars: Vec<String>,
-        #[arg(long, help = "Output masked WorkflowRunResult as JSON")]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = OutputFormat::Text,
+            help = "Output format (text, json, junit)"
+        )]
+        format: OutputFormat,
+        #[arg(long, help = "Output masked WorkflowRunResult as JSON (alias for --format json)")]
         json: bool,
     },
     /// List project workflows
@@ -93,12 +114,21 @@ enum Commands {
         #[command(subcommand)]
         kind: ImportKind,
     },
-    /// View or search masked request execution history
+    /// View, search, or compare masked request execution history
     History {
         #[arg(long)]
         search: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["LEFT_ID", "RIGHT_ID"],
+            help = "Compare two history entries by ID (or ID prefix)"
+        )]
+        compare: Option<Vec<String>>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Manage local or keyring secrets
     Secret {
@@ -109,6 +139,30 @@ enum Commands {
     Env {
         #[command(subcommand)]
         action: EnvAction,
+    },
+    /// Validate responses against an OpenAPI 3.0/3.1 contract
+    Validate {
+        /// Optional collection or request (`collection` or `collection.request`)
+        target: Option<String>,
+        #[arg(long, help = "Path to OpenAPI spec (defaults to project.yaml openapi_spec)")]
+        spec: Option<PathBuf>,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long = "var", value_name = "KEY=VALUE", help = "Runtime variable override")]
+        vars: Vec<String>,
+        #[arg(long, help = "Output validation report as JSON")]
+        json: bool,
+    },
+    /// Compare two OpenAPI 3.0/3.1 specifications for breaking and non-breaking changes
+    Diff {
+        /// Old OpenAPI specification file (YAML or JSON)
+        old: PathBuf,
+        /// New OpenAPI specification file (YAML or JSON)
+        new: PathBuf,
+        #[arg(long, help = "Output diff report as JSON")]
+        json: bool,
+        #[arg(long, help = "Exit with non-zero status if breaking changes are detected")]
+        fail_on_breaking: bool,
     },
 }
 
@@ -128,6 +182,8 @@ enum ImportKind {
         file: PathBuf,
         #[arg(long, default_value = "imported")]
         collection: String,
+        #[arg(long, help = "Link this OpenAPI spec in .xmres/project.yaml for contract validation")]
+        link: bool,
     },
     /// Import a cURL command (inline string, `@file`, or `-` / `--stdin`) into a collection
     Curl {
@@ -261,8 +317,11 @@ pub async fn run() -> Result<i32> {
             collection,
             env,
             vars,
+            format,
             json,
         } => {
+            let output_format = if json { OutputFormat::Json } else { format };
+            let suite_name = collection.clone().unwrap_or_else(|| "all".to_string());
             let proj = svc.store().load_project()?;
             let selected_env = env.as_deref().or(proj.default_environment.as_deref());
             let strict_env = env.is_some();
@@ -308,18 +367,24 @@ pub async fn run() -> Result<i32> {
                 }
             }
 
-            if json {
-                println!("{}", serde_json::to_string_pretty(&results)?);
-            } else {
-                for r in &results {
-                    print_execution_summary(r);
+            match output_format {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
                 }
-                println!(
-                    "\nSummary: {} total, {} passed, {} failed",
-                    results.len(),
-                    results.len() - failed,
-                    failed
-                );
+                OutputFormat::Junit => {
+                    print!("{}", junit::format_test_results_junit(&suite_name, &results));
+                }
+                OutputFormat::Text => {
+                    for r in &results {
+                        print_execution_summary(r);
+                    }
+                    println!(
+                        "\nSummary: {} total, {} passed, {} failed",
+                        results.len(),
+                        results.len() - failed,
+                        failed
+                    );
+                }
             }
 
             Ok(if failed == 0 { 0 } else { 1 })
@@ -328,8 +393,10 @@ pub async fn run() -> Result<i32> {
             workflow,
             env,
             vars,
+            format,
             json,
         } => {
+            let output_format = if json { OutputFormat::Json } else { format };
             let proj = svc.store().load_project()?;
             let wf = svc.store().load_workflow(&workflow)?;
             let selected_env = env.as_deref().or(proj.default_environment.as_deref());
@@ -352,10 +419,16 @@ pub async fn run() -> Result<i32> {
                 )
                 .await?;
 
-            if json {
-                println!("{}", serde_json::to_string_pretty(&run_res)?);
-            } else {
-                print_workflow_summary(&run_res);
+            match output_format {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&run_res)?);
+                }
+                OutputFormat::Junit => {
+                    print!("{}", junit::format_workflow_result_junit(&run_res));
+                }
+                OutputFormat::Text => {
+                    print_workflow_summary(&run_res);
+                }
             }
 
             Ok(if run_res.is_success() { 0 } else { 1 })
@@ -376,14 +449,29 @@ pub async fn run() -> Result<i32> {
             }
         },
         Commands::Import { kind } => match kind {
-            ImportKind::Openapi { file, collection } => {
+            ImportKind::Openapi {
+                file,
+                collection,
+                link,
+            } => {
                 ensure_project_initialized(&svc, &root)?;
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("failed reading {}", file.display()))?;
                 let col = openapi::import_openapi(&raw, &collection)?;
                 let count = col.requests.len();
                 svc.store().save_collection(&col)?;
-                println!("Imported {count} requests into collection `{}`", col.id);
+                if link {
+                    let mut proj = svc.store().load_project()?;
+                    proj.openapi_spec = Some(file.to_string_lossy().to_string());
+                    svc.store().save_project(&proj)?;
+                    println!(
+                        "Imported {count} requests into collection `{}` and linked `{}`",
+                        col.id,
+                        file.display()
+                    );
+                } else {
+                    println!("Imported {count} requests into collection `{}`", col.id);
+                }
                 Ok(0)
             }
             ImportKind::Curl {
@@ -425,8 +513,87 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
         },
-        Commands::History { search, limit } => {
+        Commands::History {
+            search,
+            limit,
+            compare,
+            json,
+        } => {
             let db_path = svc.store().history_db_path();
+            if let Some(pair) = compare {
+                let left_id = pair[0].clone();
+                let right_id = pair[1].clone();
+                let (left_opt, right_opt) = tokio::task::spawn_blocking(move || {
+                    let history = HistoryStore::open(&db_path)?;
+                    Ok::<_, anyhow::Error>((
+                        history.get_by_id_or_prefix(&left_id)?,
+                        history.get_by_id_or_prefix(&right_id)?,
+                    ))
+                })
+                .await??;
+
+                let left = left_opt.with_context(|| format!("history entry `{}` not found", pair[0]))?;
+                let right = right_opt.with_context(|| format!("history entry `{}` not found", pair[1]))?;
+                let report = diff::compare_responses(
+                    left.status,
+                    left.duration_ms,
+                    left.size_bytes,
+                    &left.headers,
+                    left.body_preview.as_bytes(),
+                    right.status,
+                    right.duration_ms,
+                    right.size_bytes,
+                    &right.headers,
+                    right.body_preview.as_bytes(),
+                );
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Comparing {} ({} {}) vs {} ({} {})",
+                        &left.id[..8.min(left.id.len())],
+                        left.method,
+                        left.resolved_url,
+                        &right.id[..8.min(right.id.len())],
+                        right.method,
+                        right.resolved_url,
+                    );
+                    if let Some((ls, rs)) = report.status_changed {
+                        println!("  Status: {:?} -> {:?}", ls, rs);
+                    }
+                    println!(
+                        "  Duration diff: {:+}ms | Size diff: {:+} B",
+                        report.duration_diff_ms, report.size_diff_bytes
+                    );
+                    for h in &report.header_diffs {
+                        println!("  Header {}: {:?} -> {:?}", h.path, h.left, h.right);
+                    }
+                    for b in &report.body_diffs {
+                        let tag = match b.kind {
+                            diff::DiffKind::Added => "+",
+                            diff::DiffKind::Removed => "-",
+                            diff::DiffKind::Changed => "~",
+                        };
+                        println!(
+                            "  {tag} {}: {} -> {}",
+                            b.path,
+                            b.left.as_deref().unwrap_or("<none>"),
+                            b.right.as_deref().unwrap_or("<none>")
+                        );
+                    }
+                    if let Some(lines) = &report.body_text_diff {
+                        for l in lines {
+                            println!("  {l}");
+                        }
+                    }
+                    if report.is_identical() {
+                        println!("  (responses are identical)");
+                    }
+                }
+                return Ok(0);
+            }
+
             let entries = tokio::task::spawn_blocking(move || {
                 let history = HistoryStore::open(&db_path)?;
                 match search {
@@ -436,19 +603,24 @@ pub async fn run() -> Result<i32> {
             })
             .await??;
 
-            for e in entries {
-                let status = e
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "ERR".to_string());
-                println!(
-                    "{} | {:<6} | {:>3} | {:>4}ms | {}",
-                    e.timestamp.format("%Y-%m-%d %H:%M:%S"),
-                    e.method,
-                    status,
-                    e.duration_ms,
-                    e.resolved_url
-                );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for e in entries {
+                    let status = e
+                        .status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "ERR".to_string());
+                    let short_id = &e.id[..8.min(e.id.len())];
+                    println!(
+                        "{short_id} | {} | {:<6} | {:>3} | {:>4}ms | {}",
+                        e.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        e.method,
+                        status,
+                        e.duration_ms,
+                        e.resolved_url
+                    );
+                }
             }
             Ok(0)
         }
@@ -471,6 +643,178 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
         },
+        Commands::Validate {
+            target,
+            spec,
+            env,
+            vars,
+            json,
+        } => {
+            let proj = svc.store().load_project()?;
+            let spec_path = spec
+                .or_else(|| proj.openapi_spec.as_ref().map(PathBuf::from))
+                .context("no OpenAPI spec provided (pass `--spec` or set `openapi_spec` in .xmres/project.yaml)")?;
+            let resolved_spec_path = if spec_path.is_absolute() {
+                spec_path
+            } else {
+                root.join(spec_path)
+            };
+            let raw_spec = std::fs::read_to_string(&resolved_spec_path)
+                .with_context(|| format!("failed reading {}", resolved_spec_path.display()))?;
+            let oapi = openapi::parse_openapi(&raw_spec)?;
+
+            let selected_env = env.as_deref().or(proj.default_environment.as_deref());
+            let strict_env = env.is_some();
+            let extra_vars = parse_var_overrides(&vars)?;
+            let _ = svc.build_variable_context(selected_env, strict_env)?;
+
+            let requests = match target {
+                Some(t) if t.contains('.') => vec![svc.find_request(&t)?],
+                Some(col_id) => match svc.store().load_collection(&col_id) {
+                    Ok(col) => col.requests,
+                    Err(_) => vec![svc.find_request(&col_id)?],
+                },
+                None => svc
+                    .store()
+                    .list_collections()?
+                    .into_iter()
+                    .flat_map(|c| c.requests)
+                    .collect(),
+            };
+
+            let client = HttpClient::from_options(&proj.http).map_err(|e| anyhow::anyhow!(e))?;
+            let mut reports = Vec::new();
+            let mut failed = 0usize;
+
+            for req in requests {
+                let executed = svc
+                    .execute_request(
+                        &client,
+                        &req,
+                        ExecuteOptions {
+                            env_name: selected_env,
+                            strict_env,
+                            default_timeout_ms: proj.timeout_ms,
+                            record_history: true,
+                            extra_vars: extra_vars.clone(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .await?;
+                let masked = executed.masked();
+                let report = match &masked.response {
+                    Some(resp) => openapi_contract::validate_response_against_spec(
+                        &oapi,
+                        masked.method,
+                        &masked.resolved_url,
+                        resp,
+                    ),
+                    None => openapi_contract::ContractValidationReport {
+                        matched_operation: None,
+                        passed: false,
+                        checks: vec![xmres_core::AssertionResult {
+                            expression: format!("[contract] {} {}", masked.method, masked.resolved_url),
+                            passed: false,
+                            message: masked
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "request failed".to_string()),
+                        }],
+                    },
+                };
+                if !report.passed {
+                    failed += 1;
+                }
+                reports.push((masked.request_name, masked.method, masked.resolved_url, report));
+            }
+
+            if json {
+                let json_out: Vec<serde_json::Value> = reports
+                    .iter()
+                    .map(|(name, method, url, rep)| {
+                        serde_json::json!({
+                            "request_name": name,
+                            "method": method,
+                            "url": url,
+                            "report": rep,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&json_out)?);
+            } else {
+                for (name, method, url, rep) in &reports {
+                    println!("{method} {name} ({url})");
+                    for c in &rep.checks {
+                        let mark = if c.passed { "✓" } else { "✗" };
+                        println!("  {mark} {} — {}", c.expression, c.message);
+                    }
+                }
+                println!(
+                    "\nContract Summary: {} total, {} passed, {} failed",
+                    reports.len(),
+                    reports.len() - failed,
+                    failed
+                );
+            }
+
+            Ok(if failed == 0 { 0 } else { 1 })
+        }
+        Commands::Diff {
+            old,
+            new,
+            json,
+            fail_on_breaking,
+        } => {
+            let old_raw = std::fs::read_to_string(&old)
+                .with_context(|| format!("failed reading {}", old.display()))?;
+            let new_raw = std::fs::read_to_string(&new)
+                .with_context(|| format!("failed reading {}", new.display()))?;
+            let old_spec = openapi::parse_openapi(&old_raw)?;
+            let new_spec = openapi::parse_openapi(&new_raw)?;
+            let report = openapi_diff::diff_openapi(&old_spec, &new_spec);
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "OpenAPI Diff ({} -> {}): {} breaking, {} non-breaking, {} unknown",
+                    report.old_version,
+                    report.new_version,
+                    report.breaking_count,
+                    report.non_breaking_count,
+                    report.unknown_count,
+                );
+                for (label, sev) in [
+                    ("BREAKING CHANGES", openapi_diff::ChangeSeverity::Breaking),
+                    ("UNKNOWN / WARNINGS", openapi_diff::ChangeSeverity::Unknown),
+                    ("ADDITIONS / NON-BREAKING", openapi_diff::ChangeSeverity::NonBreaking),
+                ] {
+                    let items: Vec<_> = report
+                        .changes
+                        .iter()
+                        .filter(|c| c.severity == sev)
+                        .collect();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    println!("\n{label}");
+                    for c in items {
+                        let mark = match sev {
+                            openapi_diff::ChangeSeverity::Breaking => "✗",
+                            openapi_diff::ChangeSeverity::Unknown => "⚠",
+                            openapi_diff::ChangeSeverity::NonBreaking => "+",
+                        };
+                        println!("  {mark} {} [{}] {}", c.operation, c.path, c.message);
+                    }
+                }
+            }
+
+            if fail_on_breaking && report.breaking_count > 0 {
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        }
         Commands::Env { action } => handle_env_command(&svc, action),
     }
 }

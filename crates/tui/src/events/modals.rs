@@ -46,6 +46,76 @@ pub fn handle_modal_key(
             KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
             _ => {}
         },
+        ModalState::ResponseCompare { scroll, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                state.modal = ModalState::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+            KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+            _ => {}
+        },
+        ModalState::ApiDiff {
+            old_path,
+            new_path,
+            active_field,
+            editing,
+            report,
+            error,
+            scroll,
+        } => {
+            if *editing {
+                match key.code {
+                    KeyCode::Esc => *editing = false,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        *active_field = (*active_field + 1) % 2;
+                    }
+                    KeyCode::Enter => {
+                        let root = runtime.service.root();
+                        let p1 = std::path::PathBuf::from(old_path.as_str().trim());
+                        let p2 = std::path::PathBuf::from(new_path.as_str().trim());
+                        let r1 = if p1.is_absolute() { p1 } else { root.join(p1) };
+                        let r2 = if p2.is_absolute() { p2 } else { root.join(p2) };
+                        match (std::fs::read_to_string(&r1), std::fs::read_to_string(&r2)) {
+                            (Ok(s1), Ok(s2)) => {
+                                match (
+                                    xmres_core::openapi::parse_openapi(&s1),
+                                    xmres_core::openapi::parse_openapi(&s2),
+                                ) {
+                                    (Ok(o1), Ok(o2)) => {
+                                        *report = Some(xmres_core::openapi_diff::diff_openapi(&o1, &o2));
+                                        *error = None;
+                                        *editing = false;
+                                        *scroll = 0;
+                                    }
+                                    (Err(e), _) | (_, Err(e)) => {
+                                        *error = Some(e.to_string());
+                                    }
+                                }
+                            }
+                            (Err(e), _) => *error = Some(format!("{}: {e}", r1.display())),
+                            (_, Err(e)) => *error = Some(format!("{}: {e}", r2.display())),
+                        }
+                    }
+                    _ => {
+                        let target = if *active_field == 0 { old_path } else { new_path };
+                        apply_text_key(key, target, false);
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => state.modal = ModalState::None,
+                    KeyCode::Char('i') | KeyCode::Tab => *editing = true,
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    _ => {}
+                }
+            }
+        }
         ModalState::ConfirmDelete {
             collection_idx,
             request_idx,
@@ -280,6 +350,33 @@ fn handle_history_modal_key(
             if let Some(entry) = entries.get(selected) {
                 load_history_entry_into_editor(entry, state);
                 return Ok(());
+            }
+        }
+        KeyCode::Char('c') => {
+            if let Some(entry) = entries.get(selected) {
+                if let Some(cur) = state.tab().last_result.as_ref().and_then(|r| r.response.as_ref()) {
+                    let report = xmres_core::diff::compare_responses(
+                        entry.status,
+                        entry.duration_ms,
+                        entry.size_bytes,
+                        &entry.headers,
+                        entry.body_preview.as_bytes(),
+                        Some(cur.status),
+                        cur.duration_ms,
+                        cur.size_bytes,
+                        &cur.headers,
+                        &cur.body,
+                    );
+                    let short_id = &entry.id[..8.min(entry.id.len())];
+                    state.modal = ModalState::ResponseCompare {
+                        title: format!("History {short_id} vs Current Response"),
+                        report,
+                        scroll: 0,
+                    };
+                    return Ok(());
+                } else {
+                    state.set_status("No active response to compare against");
+                }
             }
         }
         KeyCode::Enter => {

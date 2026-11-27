@@ -57,6 +57,17 @@ pub fn handle_paste(text: &str, state: &mut AppState) {
             search.insert_str(text, false);
             return;
         }
+        ModalState::ApiDiff {
+            old_path,
+            new_path,
+            active_field,
+            editing: true,
+            ..
+        } => {
+            let target = if *active_field == 0 { old_path } else { new_path };
+            target.insert_str(text, false);
+            return;
+        }
         ModalState::EnvManager { sub_modal, .. } => {
             match sub_modal {
                 EnvManagerSubModal::CreateEnv { name }
@@ -929,6 +940,18 @@ fn handle_normal_key(
                 tab.auth_form.api_location = match tab.auth_form.api_location {
                     ApiKeyLocation::Header => ApiKeyLocation::Query,
                     ApiKeyLocation::Query => ApiKeyLocation::Header,
+                };
+                tab.apply_forms_to_request();
+            }
+            RequestTab::Auth if state.tab().auth_form.kind == AuthKind::OAuth2 => {
+                let tab = state.tab_mut();
+                tab.auth_form.oauth_grant = match tab.auth_form.oauth_grant {
+                    xmres_core::OAuth2GrantType::ClientCredentials => {
+                        xmres_core::OAuth2GrantType::AuthorizationCode
+                    }
+                    xmres_core::OAuth2GrantType::AuthorizationCode => {
+                        xmres_core::OAuth2GrantType::ClientCredentials
+                    }
                 };
                 tab.apply_forms_to_request();
             }

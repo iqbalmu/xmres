@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum HttpMethod {
     #[default]
@@ -98,12 +98,20 @@ impl KeyValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKeyLocation {
     #[default]
     Header,
     Query,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuth2GrantType {
+    #[default]
+    ClientCredentials,
+    AuthorizationCode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -123,6 +131,26 @@ pub enum AuthConfig {
         value: String,
         #[serde(default)]
         location: ApiKeyLocation,
+    },
+    OAuth2 {
+        #[serde(default)]
+        grant_type: OAuth2GrantType,
+        #[serde(default)]
+        token_url: String,
+        #[serde(default)]
+        auth_url: Option<String>,
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        client_secret: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        use_pkce: bool,
     },
 }
 
@@ -162,7 +190,7 @@ impl MultipartField {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryBackoff {
     Fixed,
@@ -298,7 +326,7 @@ pub struct Collection {
     pub requests: Vec<RequestSpec>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretSource {
     #[default]
@@ -335,6 +363,8 @@ pub struct ProjectConfig {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
+    pub openapi_spec: Option<String>,
+    #[serde(default)]
     pub http: HttpOptions,
 }
 
@@ -353,9 +383,25 @@ impl Default for ProjectConfig {
             version: default_version(),
             default_environment: Some("local".to_string()),
             timeout_ms: default_timeout_ms(),
+            openapi_spec: None,
             http: HttpOptions::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TimingBreakdown {
+    #[serde(default)]
+    pub dns_ms: Option<u64>,
+    #[serde(default)]
+    pub connect_ms: Option<u64>,
+    #[serde(default)]
+    pub tls_ms: Option<u64>,
+    #[serde(default)]
+    pub ttfb_ms: Option<u64>,
+    #[serde(default)]
+    pub download_ms: Option<u64>,
+    pub total_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +414,8 @@ pub struct ResponseData {
     pub duration_ms: u64,
     #[serde(default)]
     pub ttfb_ms: Option<u64>,
+    #[serde(default)]
+    pub timing: Option<TimingBreakdown>,
     #[serde(default)]
     pub truncated: bool,
     pub protocol: String,

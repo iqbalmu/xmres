@@ -373,7 +373,7 @@ pub fn response_plain_text_cached(tab: &mut WorkspaceTab, theme: &Theme) -> (Str
                 "txt"
             }
         }
-        ResponseTab::Headers | ResponseTab::Tests => "txt",
+        ResponseTab::Headers | ResponseTab::Timing | ResponseTab::Tests => "txt",
     };
     (txt, ext)
 }
@@ -458,6 +458,79 @@ fn build_base_response_content(
                 String::new(),
                 vec![Line::from(Span::styled(
                     "No headers.",
+                    theme.muted_style(),
+                ))],
+            ),
+        },
+        ResponseTab::Timing => match &tab.last_result {
+            Some(res) if res.response.is_some() => {
+                let resp = res.response.as_ref().unwrap();
+                let total = resp.duration_ms.max(1);
+                let timing = resp.timing.clone().unwrap_or_else(|| xmres_core::TimingBreakdown {
+                    dns_ms: None,
+                    connect_ms: None,
+                    tls_ms: None,
+                    ttfb_ms: resp.ttfb_ms,
+                    download_ms: resp.ttfb_ms.map(|t| resp.duration_ms.saturating_sub(t)),
+                    total_ms: resp.duration_ms,
+                });
+                let phases: [(&str, Option<u64>); 5] = [
+                    ("DNS Lookup", timing.dns_ms),
+                    ("TCP Connect", timing.connect_ms),
+                    ("TLS Handshake", timing.tls_ms),
+                    ("TTFB (Wait)", timing.ttfb_ms),
+                    ("Download", timing.download_ms),
+                ];
+                let mut plain_lines = Vec::new();
+                let mut lines = Vec::new();
+                for (label, val) in phases {
+                    let val_str = val
+                        .map(|ms| format!("{ms:>5} ms"))
+                        .unwrap_or_else(|| "    N/A ".to_string());
+                    let bar_len = val
+                        .map(|ms| ((ms as f64 / total as f64) * 24.0).round() as usize)
+                        .unwrap_or(0)
+                        .clamp(usize::from(val.is_some()), 24);
+                    let bar = if val.is_some() {
+                        format!("{}{}", "█".repeat(bar_len), "░".repeat(24 - bar_len))
+                    } else {
+                        "░".repeat(24)
+                    };
+                    plain_lines.push(format!("{label:<14} {val_str}  {bar}"));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{label:<14} "), Style::default().fg(theme.accent)),
+                        Span::styled(format!("{val_str}  "), theme.text_style()),
+                        Span::styled(
+                            bar,
+                            if val.is_some() {
+                                Style::default().fg(theme.success)
+                            } else {
+                                theme.muted_style()
+                            },
+                        ),
+                    ]));
+                }
+                plain_lines.push("─".repeat(48));
+                plain_lines.push(format!("{:<14} {:>5} ms", "Total", timing.total_ms));
+                lines.push(Line::from(Span::styled("─".repeat(48), theme.muted_style())));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:<14} ", "Total"),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:>5} ms", timing.total_ms),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                (plain_lines.join("\n"), lines)
+            }
+            _ => (
+                String::new(),
+                vec![Line::from(Span::styled(
+                    "No timing data yet.",
                     theme.muted_style(),
                 ))],
             ),

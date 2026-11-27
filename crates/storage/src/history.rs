@@ -162,6 +162,27 @@ impl HistoryStore {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
+
+    pub fn get_by_id_or_prefix(&self, id_or_prefix: &str) -> Result<Option<HistoryEntry>> {
+        let escaped = id_or_prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("{escaped}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, request_id, request_name, method, resolved_url,
+                    status, duration_ms, size_bytes, error, headers_json, body_preview, assertions_json
+             FROM executions
+             WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\'
+             ORDER BY timestamp DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![id_or_prefix, like], row_to_entry)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
 }
 
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
@@ -219,6 +240,7 @@ mod tests {
                 size_bytes: 26,
                 duration_ms: 42,
                 ttfb_ms: Some(15),
+                timing: None,
                 truncated: false,
                 protocol: "HTTP/1.1".into(),
                 cookies: vec![],

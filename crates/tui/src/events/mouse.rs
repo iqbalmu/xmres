@@ -412,7 +412,9 @@ fn handle_modal_mouse(
         .collect();
 
     match &mut state.modal {
-        ModalState::Help { scroll } => match mouse.kind {
+        ModalState::Help { scroll }
+        | ModalState::ApiDiff { scroll, .. }
+        | ModalState::ResponseCompare { scroll, .. } => match mouse.kind {
             MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(2),
             MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(2),
             MouseEventKind::Down(MouseButton::Left)

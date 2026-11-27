@@ -804,6 +804,7 @@ mod tests {
             size_bytes: 98,
             duration_ms: 120,
             ttfb_ms: Some(45),
+            timing: None,
             truncated: false,
             protocol: "HTTP/1.1".into(),
             cookies: vec![],

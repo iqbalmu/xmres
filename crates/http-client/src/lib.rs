@@ -1,17 +1,21 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use reqwest::{Method, Version};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xmres_core::request::{NormalizedBody, normalize_request};
 use xmres_core::{
-    ExecutionResult, HttpMethod, HttpOptions, MultipartField, RequestSpec, ResponseData,
-    RetryBackoff, RetryPolicy,
+    AuthConfig, ExecutionResult, HttpMethod, HttpOptions, MultipartField, RequestSpec,
+    ResponseData, RetryBackoff, RetryPolicy, TimingBreakdown,
 };
+
+pub mod oauth2;
 
 /// Default response body buffer cap (10 MB) to prevent unbounded memory growth.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
@@ -74,6 +78,7 @@ pub trait HttpTransport: Send + Sync {
 pub struct HttpClient {
     client: reqwest::Client,
     config: HttpClientConfig,
+    oauth_cache: Arc<Mutex<oauth2::OAuthTokenCache>>,
 }
 
 impl Default for HttpClient {
@@ -122,7 +127,11 @@ impl HttpClient {
         let client = builder
             .build()
             .map_err(|e| format!("reqwest client initialization failed: {e}"))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            oauth_cache: Arc::new(Mutex::new(Default::default())),
+        })
     }
 
     pub fn new() -> Self {
@@ -192,7 +201,36 @@ impl HttpClient {
         let id = Uuid::new_v4();
         let timestamp = Utc::now();
         let timeout_ms = req.timeout_ms.unwrap_or(default_timeout_ms).max(1);
-        let normalized = normalize_request(req);
+
+        let mut req_for_exec = std::borrow::Cow::Borrowed(req);
+        if matches!(req.auth, AuthConfig::OAuth2 { .. }) {
+            match oauth2::resolve_oauth2_token(&self.client, &self.oauth_cache, &req.auth, &cancel).await {
+                Ok(Some(token)) => {
+                    let mut owned = req.clone();
+                    if let AuthConfig::OAuth2 { access_token, .. } = &mut owned.auth {
+                        *access_token = Some(token);
+                    }
+                    req_for_exec = std::borrow::Cow::Owned(owned);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return ExecutionResult {
+                        id,
+                        timestamp,
+                        request_id: Some(req.id.clone()),
+                        request_name: req.name.clone(),
+                        method: req.method,
+                        resolved_url: req.url.clone(),
+                        response: None,
+                        error: Some(e),
+                        assertions: Vec::new(),
+                        duration_ms: 0,
+                    };
+                }
+            }
+        }
+
+        let normalized = normalize_request(&req_for_exec);
 
         let method = to_reqwest_method(normalized.method);
         let mut builder = self
@@ -357,6 +395,7 @@ impl HttpClient {
         }
 
         let duration_ms = started.elapsed().as_millis() as u64;
+        let download_ms = duration_ms.saturating_sub(ttfb_ms);
         let size_bytes = body_bytes.len();
 
         ExecutionResult {
@@ -374,6 +413,14 @@ impl HttpClient {
                 size_bytes,
                 duration_ms,
                 ttfb_ms: Some(ttfb_ms),
+                timing: Some(TimingBreakdown {
+                    dns_ms: None,
+                    connect_ms: None,
+                    tls_ms: None,
+                    ttfb_ms: Some(ttfb_ms),
+                    download_ms: Some(download_ms),
+                    total_ms: duration_ms,
+                }),
                 truncated,
                 protocol,
                 cookies,

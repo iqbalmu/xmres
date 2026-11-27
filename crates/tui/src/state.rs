@@ -75,14 +75,16 @@ impl RequestTab {
 pub enum ResponseTab {
     Body,
     Headers,
+    Timing,
     Tests,
     Curl,
 }
 
 impl ResponseTab {
-    pub const ALL: [ResponseTab; 4] = [
+    pub const ALL: [ResponseTab; 5] = [
         ResponseTab::Body,
         ResponseTab::Headers,
+        ResponseTab::Timing,
         ResponseTab::Tests,
         ResponseTab::Curl,
     ];
@@ -91,6 +93,7 @@ impl ResponseTab {
         match self {
             ResponseTab::Body => "Body",
             ResponseTab::Headers => "Headers",
+            ResponseTab::Timing => "Timing",
             ResponseTab::Tests => "Tests",
             ResponseTab::Curl => "cURL",
         }
@@ -168,14 +171,16 @@ pub enum AuthKind {
     Bearer,
     Basic,
     ApiKey,
+    OAuth2,
 }
 
 impl AuthKind {
-    pub const ALL: [AuthKind; 4] = [
+    pub const ALL: [AuthKind; 5] = [
         AuthKind::None,
         AuthKind::Bearer,
         AuthKind::Basic,
         AuthKind::ApiKey,
+        AuthKind::OAuth2,
     ];
 
     pub fn title(self) -> &'static str {
@@ -184,6 +189,7 @@ impl AuthKind {
             AuthKind::Bearer => "Bearer",
             AuthKind::Basic => "Basic",
             AuthKind::ApiKey => "API Key",
+            AuthKind::OAuth2 => "OAuth 2.0",
         }
     }
 
@@ -208,6 +214,13 @@ pub struct AuthFormState {
     pub api_key: TextBuffer,
     pub api_value: TextBuffer,
     pub api_location: ApiKeyLocation,
+    pub oauth_grant: xmres_core::OAuth2GrantType,
+    pub oauth_token_url: TextBuffer,
+    pub oauth_auth_url: TextBuffer,
+    pub oauth_client_id: TextBuffer,
+    pub oauth_client_secret: TextBuffer,
+    pub oauth_scope: TextBuffer,
+    pub oauth_use_pkce: bool,
 }
 
 impl Default for AuthFormState {
@@ -221,6 +234,13 @@ impl Default for AuthFormState {
             api_key: TextBuffer::default(),
             api_value: TextBuffer::default(),
             api_location: ApiKeyLocation::Header,
+            oauth_grant: xmres_core::OAuth2GrantType::ClientCredentials,
+            oauth_token_url: TextBuffer::default(),
+            oauth_auth_url: TextBuffer::default(),
+            oauth_client_id: TextBuffer::default(),
+            oauth_client_secret: TextBuffer::default(),
+            oauth_scope: TextBuffer::default(),
+            oauth_use_pkce: true,
         }
     }
 }
@@ -249,6 +269,25 @@ impl AuthFormState {
                 s.api_value.set_text(value);
                 s.api_location = *location;
             }
+            AuthConfig::OAuth2 {
+                grant_type,
+                token_url,
+                auth_url,
+                client_id,
+                client_secret,
+                scope,
+                use_pkce,
+                ..
+            } => {
+                s.kind = AuthKind::OAuth2;
+                s.oauth_grant = *grant_type;
+                s.oauth_token_url.set_text(token_url);
+                s.oauth_auth_url.set_text(auth_url.as_deref().unwrap_or(""));
+                s.oauth_client_id.set_text(client_id);
+                s.oauth_client_secret.set_text(client_secret);
+                s.oauth_scope.set_text(scope.as_deref().unwrap_or(""));
+                s.oauth_use_pkce = *use_pkce;
+            }
         }
         s
     }
@@ -268,6 +307,19 @@ impl AuthFormState {
                 value: self.api_value.as_str().to_string(),
                 location: self.api_location,
             },
+            AuthKind::OAuth2 => AuthConfig::OAuth2 {
+                grant_type: self.oauth_grant,
+                token_url: self.oauth_token_url.as_str().to_string(),
+                auth_url: (!self.oauth_auth_url.as_str().trim().is_empty())
+                    .then(|| self.oauth_auth_url.as_str().to_string()),
+                client_id: self.oauth_client_id.as_str().to_string(),
+                client_secret: self.oauth_client_secret.as_str().to_string(),
+                scope: (!self.oauth_scope.as_str().trim().is_empty())
+                    .then(|| self.oauth_scope.as_str().to_string()),
+                refresh_token: None,
+                access_token: None,
+                use_pkce: self.oauth_use_pkce,
+            },
         }
     }
 
@@ -277,6 +329,7 @@ impl AuthFormState {
             AuthKind::Bearer => 1,
             AuthKind::Basic => 2,
             AuthKind::ApiKey => 2,
+            AuthKind::OAuth2 => 5,
         }
     }
 
@@ -287,6 +340,11 @@ impl AuthFormState {
             (AuthKind::Basic, 1) => Some(&self.password),
             (AuthKind::ApiKey, 0) => Some(&self.api_key),
             (AuthKind::ApiKey, 1) => Some(&self.api_value),
+            (AuthKind::OAuth2, 0) => Some(&self.oauth_token_url),
+            (AuthKind::OAuth2, 1) => Some(&self.oauth_auth_url),
+            (AuthKind::OAuth2, 2) => Some(&self.oauth_client_id),
+            (AuthKind::OAuth2, 3) => Some(&self.oauth_client_secret),
+            (AuthKind::OAuth2, 4) => Some(&self.oauth_scope),
             _ => None,
         }
     }
@@ -298,6 +356,11 @@ impl AuthFormState {
             (AuthKind::Basic, 1) => Some(&mut self.password),
             (AuthKind::ApiKey, 0) => Some(&mut self.api_key),
             (AuthKind::ApiKey, 1) => Some(&mut self.api_value),
+            (AuthKind::OAuth2, 0) => Some(&mut self.oauth_token_url),
+            (AuthKind::OAuth2, 1) => Some(&mut self.oauth_auth_url),
+            (AuthKind::OAuth2, 2) => Some(&mut self.oauth_client_id),
+            (AuthKind::OAuth2, 3) => Some(&mut self.oauth_client_secret),
+            (AuthKind::OAuth2, 4) => Some(&mut self.oauth_scope),
             _ => None,
         }
     }
@@ -410,12 +473,14 @@ pub enum PaletteAction {
     CycleTheme,
     OpenExternalEditor,
     ShowCurl,
+    DiffOpenApi,
+    CompareResponse,
     ShowHelp,
     Quit,
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 19] = [
+    pub const ALL: [(PaletteAction, &'static str); 21] = [
         (PaletteAction::OpenProject, "Open / Init Project (o)"),
         (
             PaletteAction::ToggleSidebar,
@@ -451,6 +516,14 @@ impl PaletteAction {
             "Edit Body / Response in $EDITOR (e)",
         ),
         (PaletteAction::ShowCurl, "View cURL Command (c)"),
+        (
+            PaletteAction::DiffOpenApi,
+            "Diff OpenAPI Specs (Breaking / Non-Breaking)",
+        ),
+        (
+            PaletteAction::CompareResponse,
+            "Compare Response with History (Structural Diff)",
+        ),
         (PaletteAction::ShowHelp, "Show Keybindings Help (?)"),
         (PaletteAction::Quit, "Quit xmres (q)"),
     ];
@@ -660,6 +733,20 @@ pub enum ModalState {
         search: TextBuffer,
         searching: bool,
         detail_scroll: u16,
+    },
+    ApiDiff {
+        old_path: TextBuffer,
+        new_path: TextBuffer,
+        active_field: usize,
+        editing: bool,
+        report: Option<xmres_core::openapi_diff::ApiDiffReport>,
+        error: Option<String>,
+        scroll: u16,
+    },
+    ResponseCompare {
+        title: String,
+        report: xmres_core::diff::ResponseDiffReport,
+        scroll: u16,
     },
     Help {
         scroll: u16,
