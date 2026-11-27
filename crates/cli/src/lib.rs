@@ -15,6 +15,8 @@ use xmres_core::{
 use xmres_http_client::HttpClient;
 use xmres_storage::history::HistoryStore;
 
+mod update;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Text,
@@ -165,6 +167,13 @@ enum Commands {
         json: bool,
         #[arg(long, help = "Exit with non-zero status if breaking changes are detected")]
         fail_on_breaking: bool,
+    },
+    /// Update xmres to the latest (or specified) release
+    Update {
+        #[arg(long, help = "Target release tag (e.g. v0.2.0)")]
+        version: Option<String>,
+        #[arg(long, help = "Only check if an update is available")]
+        check: bool,
     },
 }
 
@@ -827,6 +836,7 @@ pub async fn run() -> Result<i32> {
                 Ok(0)
             }
         }
+        Commands::Update { version, check } => update::run_update(version, check).await,
         Commands::Env { action } => handle_env_command(&svc, action),
     }
 }

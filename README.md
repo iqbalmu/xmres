@@ -9,8 +9,15 @@ A fast, keyboard-first API engineering toolkit for exploring, testing, debugging
 ## Quick Start
 
 ```bash
-# Build & install locally
+# Install via one-liner (Linux / macOS)
+curl -fsSL https://raw.githubusercontent.com/iqbalmu/xmres/master/install.sh | sh
+
+# Or build & install from local source
 cargo install --path .
+
+# Check for or install updates
+xmres update --check
+xmres update
 
 # Initialize a project in your repo (creates .xmres/)
 xmres init
