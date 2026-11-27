@@ -444,6 +444,7 @@ pub struct ResponseCacheKey {
     pub theme_kind: ThemeKind,
     pub search_query: String,
     pub curl_fingerprint: u64,
+    pub fold_fingerprint: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -452,6 +453,7 @@ pub struct CachedResponseView {
     pub plain_text: String,
     pub styled_lines: Vec<Line<'static>>,
     pub match_lines: Vec<usize>,
+    pub line_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +475,7 @@ pub enum PaletteAction {
     CycleTheme,
     OpenExternalEditor,
     ShowCurl,
+    OpenApiExplorer,
     DiffOpenApi,
     CompareResponse,
     ShowHelp,
@@ -480,7 +483,7 @@ pub enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub const ALL: [(PaletteAction, &'static str); 21] = [
+    pub const ALL: [(PaletteAction, &'static str); 22] = [
         (PaletteAction::OpenProject, "Open / Init Project (o)"),
         (
             PaletteAction::ToggleSidebar,
@@ -516,6 +519,10 @@ impl PaletteAction {
             "Edit Body / Response in $EDITOR (e)",
         ),
         (PaletteAction::ShowCurl, "View cURL Command (c)"),
+        (
+            PaletteAction::OpenApiExplorer,
+            "OpenAPI Explorer (Browse & Load Endpoints)",
+        ),
         (
             PaletteAction::DiffOpenApi,
             "Diff OpenAPI Specs (Breaking / Non-Breaking)",
@@ -743,6 +750,15 @@ pub enum ModalState {
         error: Option<String>,
         scroll: u16,
     },
+    OpenApiExplorer {
+        spec_path: TextBuffer,
+        editing_path: bool,
+        endpoints: Vec<RequestSpec>,
+        selected: usize,
+        filter: TextBuffer,
+        filtering: bool,
+        error: Option<String>,
+    },
     ResponseCompare {
         title: String,
         report: xmres_core::diff::ResponseDiffReport,
@@ -795,6 +811,7 @@ pub struct WorkspaceTab {
     pub loading_started: Option<Instant>,
     pub cancel_token: Option<CancellationToken>,
     pub response_cache: Option<CachedResponseView>,
+    pub response_collapsed_paths: std::collections::BTreeSet<String>,
     pub chained_vars: BTreeMap<String, String>,
     pub http_client: HttpClient,
 }
@@ -869,6 +886,7 @@ impl WorkspaceTab {
             loading_started: None,
             cancel_token: None,
             response_cache: None,
+            response_collapsed_paths: std::collections::BTreeSet::new(),
             chained_vars: BTreeMap::new(),
             http_client,
         };
@@ -1194,6 +1212,7 @@ pub struct AppState {
     pub var_ac_dismissed: bool,
     pub layout: LayoutMap,
     pub pending_save_request: Option<RequestSpec>,
+    pub pinned_history: Option<HistoryEntry>,
     pub should_quit: bool,
     pub dirty_render: bool,
     pub spinner_tick: usize,
@@ -1237,6 +1256,7 @@ impl AppState {
             var_ac_dismissed: false,
             layout: LayoutMap::default(),
             pending_save_request: None,
+            pinned_history: None,
             should_quit: false,
             dirty_render: true,
             spinner_tick: 0,

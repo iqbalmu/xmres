@@ -33,6 +33,7 @@ pub fn draw_modals(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
         }
         ModalState::History { .. } => draw_history_modal(frame, state, theme),
         ModalState::ApiDiff { .. } => draw_api_diff_modal(frame, state, theme),
+        ModalState::OpenApiExplorer { .. } => draw_openapi_explorer_modal(frame, state, theme),
         ModalState::ResponseCompare { .. } => draw_response_compare_modal(frame, state, theme),
         ModalState::Help { scroll } => draw_help_modal(frame, scroll, theme),
     }
@@ -442,21 +443,32 @@ fn draw_history_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
             .enumerate()
             .map(|(i, e)| {
                 let is_sel = i == sel;
+                let is_pinned = state
+                    .pinned_history
+                    .as_ref()
+                    .is_some_and(|p| p.id == e.id);
                 let status_span = match e.status {
                     Some(code) => Span::styled(format!("{code:>3} "), theme.status_badge(code)),
                     None => Span::styled("ERR ", theme.danger_badge()),
                 };
-                let line = Line::from(vec![
+                let mut row_spans = vec![
                     Span::raw(if is_sel { "▸ " } else { "  " }),
                     status_span,
-                    Span::styled(
-                        format!("{:<6} ", e.method),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(truncate_display(&e.resolved_url, max_url), theme.text_style()),
-                ]);
+                ];
+                if is_pinned {
+                    row_spans.push(Span::styled("[A] ", theme.warning_badge()));
+                }
+                row_spans.push(Span::styled(
+                    format!("{:<6} ", e.method),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                row_spans.push(Span::styled(
+                    truncate_display(&e.resolved_url, max_url),
+                    theme.text_style(),
+                ));
+                let line = Line::from(row_spans);
                 let style = if is_sel {
                     theme.selection_style()
                 } else {
@@ -567,10 +579,15 @@ fn draw_history_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
         );
     }
 
+    let compare_hint = if state.pinned_history.is_some() {
+        "m: Unpin A  •  c: Compare A vs B"
+    } else {
+        "m: Pin A  •  c: Compare w/ Current"
+    };
     frame.render_widget(
-        Paragraph::new(
-            " j/k: Select  •  Enter: Load & Replay  •  l: Load URL  •  c: Compare w/ Current  •  /: Search  •  Esc: Close",
-        )
+        Paragraph::new(format!(
+            " j/k: Select  •  Enter: Replay  •  l: Load  •  {compare_hint}  •  /: Search  •  Esc: Close"
+        ))
         .style(theme.muted_style()),
         vchunks[2],
     );
@@ -831,6 +848,226 @@ fn draw_response_compare_modal(frame: &mut Frame, state: &mut AppState, theme: &
             Span::styled(" Close", theme.muted_style()),
         ])),
         chunks[1],
+    );
+}
+
+fn draw_openapi_explorer_modal(frame: &mut Frame, state: &mut AppState, theme: &Theme) {
+    let ModalState::OpenApiExplorer {
+        spec_path,
+        editing_path,
+        endpoints,
+        selected,
+        filter,
+        filtering,
+        error,
+    } = &state.modal
+    else {
+        return;
+    };
+
+    let area = centered_rect_clamped(90, 84, 62, 16, frame.area());
+    state.layout.modal_outer = area;
+    frame.render_widget(Clear, area);
+
+    let outer = modal_block(
+        format!(" OpenAPI Explorer ({} endpoints) ", endpoints.len()),
+        theme.modal_border_style(),
+    );
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let path_blk = modal_block(" OpenAPI Spec Path ", theme.border_style(*editing_path));
+    let path_inner = path_blk.inner(chunks[0]);
+    frame.render_widget(path_blk, chunks[0]);
+    let path_spans = render_inline_with_cursor(
+        spec_path,
+        *editing_path,
+        path_inner.width.saturating_sub(1) as usize,
+        false,
+        theme,
+    );
+    frame.render_widget(Paragraph::new(Line::from(path_spans)), path_inner);
+
+    let mut f_spans = vec![Span::styled(" / ", theme.warning_badge()), Span::raw(" ")];
+    if *filtering {
+        f_spans.extend(render_inline_with_cursor(
+            filter,
+            true,
+            chunks[1].width.saturating_sub(8) as usize,
+            false,
+            theme,
+        ));
+    } else if filter.as_str().is_empty() {
+        f_spans.push(Span::styled(
+            "Press '/' to filter endpoints, 'p' to change spec path...",
+            theme.muted_style(),
+        ));
+    } else {
+        f_spans.push(Span::styled(
+            filter.as_str().to_string(),
+            Style::default().fg(theme.warning),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(f_spans)).style(theme.surface_style()),
+        chunks[1],
+    );
+
+    if let Some(err) = error {
+        frame.render_widget(
+            Paragraph::new(format!("Error: {err}"))
+                .style(Style::default().fg(theme.danger))
+                .wrap(Wrap { trim: false }),
+            chunks[2],
+        );
+    } else {
+        let q = filter.as_str().trim().to_ascii_lowercase();
+        let filtered: Vec<&xmres_core::RequestSpec> = endpoints
+            .iter()
+            .filter(|r| {
+                q.is_empty()
+                    || r.name.to_ascii_lowercase().contains(&q)
+                    || r.url.to_ascii_lowercase().contains(&q)
+                    || r.method.as_str().to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(chunks[2]);
+
+        let left_block = modal_block(" Endpoints ", theme.border_style(!*editing_path));
+        let left_inner = left_block.inner(panes[0]);
+        if filtered.is_empty() {
+            frame.render_widget(
+                Paragraph::new(" No matching endpoints.")
+                    .style(theme.muted_style())
+                    .block(left_block),
+                panes[0],
+            );
+        } else {
+            let sel = (*selected).min(filtered.len() - 1);
+            let max_u = left_inner.width.saturating_sub(12) as usize;
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let is_sel = i == sel;
+                    let line = Line::from(vec![
+                        Span::raw(if is_sel { "▸ " } else { "  " }),
+                        Span::styled(
+                            format!("{:<6} ", r.method.as_str()),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(truncate_display(&r.url, max_u), theme.text_style()),
+                    ]);
+                    ListItem::new(line).style(if is_sel {
+                        theme.selection_style()
+                    } else {
+                        Style::default()
+                    })
+                })
+                .collect();
+            let mut list_state = ListState::default();
+            list_state.select(Some(sel));
+            frame.render_stateful_widget(
+                List::new(items).block(left_block),
+                panes[0],
+                &mut list_state,
+            );
+        }
+
+        let right_block = modal_block(" Endpoint Details ", theme.border_style(false));
+        if let Some(req) = filtered.get((*selected).min(filtered.len().saturating_sub(1))) {
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{} ", req.method.as_str()),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(req.name.clone(), theme.text_style()),
+                ]),
+                Line::from(Span::styled(req.url.clone(), theme.muted_style())),
+                Line::from(""),
+            ];
+            if !req.headers.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("Headers ({}):", req.headers.len()),
+                    Style::default().fg(theme.accent),
+                )));
+                for h in &req.headers {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}: {}", h.key, h.value),
+                        theme.text_style(),
+                    )));
+                }
+                lines.push(Line::from(""));
+            }
+            if !req.query.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("Query Params ({}):", req.query.len()),
+                    Style::default().fg(theme.accent),
+                )));
+                for qp in &req.query {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}={}", qp.key, qp.value),
+                        theme.text_style(),
+                    )));
+                }
+                lines.push(Line::from(""));
+            }
+            if let xmres_core::RequestBody::Json(body) = &req.body {
+                lines.push(Line::from(Span::styled(
+                    "Sample JSON Body:",
+                    Style::default().fg(theme.accent),
+                )));
+                for l in body.lines().take(25) {
+                    lines.push(Line::from(Span::styled(l.to_string(), theme.text_style())));
+                }
+            }
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(right_block),
+                panes[1],
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(" Select an endpoint.")
+                    .style(theme.muted_style())
+                    .block(right_block),
+                panes[1],
+            );
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Enter", theme.accent_badge()),
+            Span::styled(" Load Endpoint  ", theme.muted_style()),
+            Span::styled("/", theme.accent_badge()),
+            Span::styled(" Filter  ", theme.muted_style()),
+            Span::styled("p", theme.accent_badge()),
+            Span::styled(" Spec Path  ", theme.muted_style()),
+            Span::styled("Esc", theme.accent_badge()),
+            Span::styled(" Close", theme.muted_style()),
+        ])),
+        chunks[3],
     );
 }
 

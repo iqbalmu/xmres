@@ -68,6 +68,22 @@ pub fn handle_paste(text: &str, state: &mut AppState) {
             target.insert_str(text, false);
             return;
         }
+        ModalState::OpenApiExplorer {
+            spec_path,
+            editing_path: true,
+            ..
+        } => {
+            spec_path.insert_str(text, false);
+            return;
+        }
+        ModalState::OpenApiExplorer {
+            filter,
+            filtering: true,
+            ..
+        } => {
+            filter.insert_str(text, false);
+            return;
+        }
         ModalState::EnvManager { sub_modal, .. } => {
             match sub_modal {
                 EnvManagerSubModal::CreateEnv { name }
@@ -738,6 +754,58 @@ fn handle_normal_key(
             } else {
                 "Response wrap: OFF (Left/Right to scroll)"
             });
+        }
+        KeyCode::Enter | KeyCode::Char(' ')
+            if state.focus == FocusPane::Response
+                && state.tab().response_tab == crate::state::ResponseTab::Body =>
+        {
+            let theme = state.theme();
+            ensure_response_cache(state.tab_mut(), &theme);
+            let line_idx = state.tab().response_scroll as usize;
+            let path_opt = state
+                .tab()
+                .response_cache
+                .as_ref()
+                .and_then(|c| c.line_paths.get(line_idx))
+                .cloned();
+            if let Some(path) = path_opt
+                && path != "$"
+            {
+                let tab = state.tab_mut();
+                let collapsed = if tab.response_collapsed_paths.contains(&path) {
+                    tab.response_collapsed_paths.remove(&path);
+                    false
+                } else {
+                    tab.response_collapsed_paths.insert(path.clone());
+                    true
+                };
+                tab.invalidate_response_cache();
+                state.set_status(if collapsed {
+                    format!("Collapsed {path}")
+                } else {
+                    format!("Expanded {path}")
+                });
+            }
+        }
+        KeyCode::Char('Y')
+            if state.focus == FocusPane::Response
+                && state.tab().response_tab == crate::state::ResponseTab::Body =>
+        {
+            let theme = state.theme();
+            ensure_response_cache(state.tab_mut(), &theme);
+            let line_idx = state.tab().response_scroll as usize;
+            let path_opt = state
+                .tab()
+                .response_cache
+                .as_ref()
+                .and_then(|c| c.line_paths.get(line_idx))
+                .cloned();
+            if let Some(path) = path_opt {
+                match crate::clipboard::copy_to_clipboard(&path) {
+                    Ok(_) => state.set_status(format!("Copied JSONPath: {path}")),
+                    Err(e) => state.set_status(format!("JSONPath {path} (copy failed: {e})")),
+                }
+            }
         }
         KeyCode::Char('/') if state.focus == FocusPane::Response => {
             let tab = state.tab_mut();

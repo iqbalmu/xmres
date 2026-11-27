@@ -424,6 +424,24 @@ fn handle_modal_mouse(
             }
             _ => {}
         },
+        ModalState::OpenApiExplorer {
+            endpoints,
+            selected,
+            ..
+        } => match mouse.kind {
+            MouseEventKind::ScrollUp => *selected = selected.saturating_sub(1),
+            MouseEventKind::ScrollDown => {
+                if *selected + 1 < endpoints.len() {
+                    *selected += 1;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if !rect_contains(state.layout.modal_outer, col, row) =>
+            {
+                state.modal = ModalState::None;
+            }
+            _ => {}
+        },
         ModalState::History {
             entries,
             selected,

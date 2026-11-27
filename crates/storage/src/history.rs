@@ -9,6 +9,7 @@ use xmres_secrets::{mask_assertions, mask_headers, mask_secrets};
 use crate::Result;
 
 const MAX_BODY_PREVIEW_BYTES: usize = 64 * 1024;
+const DEFAULT_MAX_HISTORY_ENTRIES: usize = 500;
 const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +127,7 @@ impl HistoryStore {
                 assertions_json,
             ],
         )?;
+        let _ = self.prune(DEFAULT_MAX_HISTORY_ENTRIES);
         Ok(())
     }
 
@@ -182,6 +184,21 @@ impl HistoryStore {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
         }
+    }
+
+    pub fn prune(&self, max_entries: usize) -> Result<usize> {
+        let deleted = self.conn.execute(
+            "DELETE FROM executions WHERE id NOT IN (
+                SELECT id FROM executions ORDER BY timestamp DESC LIMIT ?1
+            )",
+            params![max_entries as i64],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn clear(&self) -> Result<usize> {
+        let deleted = self.conn.execute("DELETE FROM executions", [])?;
+        Ok(deleted)
     }
 }
 

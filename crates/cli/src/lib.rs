@@ -127,6 +127,8 @@ enum Commands {
             help = "Compare two history entries by ID (or ID prefix)"
         )]
         compare: Option<Vec<String>>,
+        #[arg(long, help = "Clear all recorded execution history")]
+        clear: bool,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -517,9 +519,19 @@ pub async fn run() -> Result<i32> {
             search,
             limit,
             compare,
+            clear,
             json,
         } => {
             let db_path = svc.store().history_db_path();
+            if clear {
+                let deleted = tokio::task::spawn_blocking(move || {
+                    let history = HistoryStore::open(&db_path)?;
+                    history.clear()
+                })
+                .await??;
+                println!("Cleared {deleted} history entries");
+                return Ok(0);
+            }
             if let Some(pair) = compare {
                 let left_id = pair[0].clone();
                 let right_id = pair[1].clone();

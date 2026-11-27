@@ -1,5 +1,8 @@
+use std::collections::BTreeSet;
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use serde_json::Value;
 
 use crate::theme::Theme;
 
@@ -8,6 +11,119 @@ pub fn highlight_json(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     text.lines()
         .map(|line| highlight_json_line(line, theme))
         .collect()
+}
+
+/// Renders pretty JSON with collapsible containers (`Object` / `Array`) and parallel JSONPath per line.
+pub fn render_collapsible_json(
+    value: &Value,
+    collapsed_paths: &BTreeSet<String>,
+    theme: &Theme,
+) -> (String, Vec<Line<'static>>, Vec<String>) {
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut line_paths: Vec<String> = Vec::new();
+    format_json_node(
+        value,
+        "$",
+        0,
+        None,
+        false,
+        collapsed_paths,
+        &mut raw_lines,
+        &mut line_paths,
+    );
+    let plain = raw_lines.join("\n");
+    let styled = raw_lines
+        .iter()
+        .map(|l| highlight_json_line(l, theme))
+        .collect();
+    (plain, styled, line_paths)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_json_node(
+    value: &Value,
+    path: &str,
+    indent: usize,
+    key_prefix: Option<&str>,
+    trailing_comma: bool,
+    collapsed: &BTreeSet<String>,
+    out_lines: &mut Vec<String>,
+    out_paths: &mut Vec<String>,
+) {
+    let pad = "  ".repeat(indent);
+    let prefix = match key_prefix {
+        Some(k) => format!("{pad}{}: ", serde_json::to_string(k).unwrap_or_default()),
+        None => pad.clone(),
+    };
+    let comma = if trailing_comma { "," } else { "" };
+
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                out_lines.push(format!("{prefix}{{}}{comma}"));
+                out_paths.push(path.to_string());
+                return;
+            }
+            if collapsed.contains(path) {
+                out_lines.push(format!("{prefix}{{ ... {} keys }}{comma}", map.len()));
+                out_paths.push(path.to_string());
+                return;
+            }
+            out_lines.push(format!("{prefix}{{"));
+            out_paths.push(path.to_string());
+            let len = map.len();
+            for (idx, (k, v)) in map.iter().enumerate() {
+                let child_path = format!("{path}.{k}");
+                format_json_node(
+                    v,
+                    &child_path,
+                    indent + 1,
+                    Some(k),
+                    idx + 1 < len,
+                    collapsed,
+                    out_lines,
+                    out_paths,
+                );
+            }
+            out_lines.push(format!("{pad}}}{comma}"));
+            out_paths.push(path.to_string());
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                out_lines.push(format!("{prefix}[]{comma}"));
+                out_paths.push(path.to_string());
+                return;
+            }
+            if collapsed.contains(path) {
+                out_lines.push(format!("{prefix}[ ... {} items ]{comma}", arr.len()));
+                out_paths.push(path.to_string());
+                return;
+            }
+            out_lines.push(format!("{prefix}["));
+            out_paths.push(path.to_string());
+            let len = arr.len();
+            for (idx, v) in arr.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                format_json_node(
+                    v,
+                    &child_path,
+                    indent + 1,
+                    None,
+                    idx + 1 < len,
+                    collapsed,
+                    out_lines,
+                    out_paths,
+                );
+            }
+            out_lines.push(format!("{pad}]{comma}"));
+            out_paths.push(path.to_string());
+        }
+        scalar => {
+            let val_str = serde_json::to_string(scalar).unwrap_or_else(|_| "null".to_string());
+            out_lines.push(format!("{prefix}{val_str}{comma}"));
+            out_paths.push(path.to_string());
+        }
+    }
 }
 
 fn highlight_json_line(line: &str, theme: &Theme) -> Line<'static> {
@@ -108,5 +224,26 @@ mod tests {
         // `-foo` outside string should not be colored as number
         let non_num = highlight_json("-foo", &theme);
         assert_eq!(non_num[0].spans[0].style.fg, Some(theme.json_punct));
+    }
+
+    #[test]
+    fn renders_collapsible_json_with_paths() {
+        let theme = Theme::dark();
+        let val = serde_json::json!({
+            "data": [
+                {"id": 1, "name": "ada"},
+                {"id": 2, "name": "grace"}
+            ]
+        });
+        let mut collapsed = BTreeSet::new();
+        let (plain_open, _, paths_open) = render_collapsible_json(&val, &collapsed, &theme);
+        assert!(paths_open.iter().any(|p| p == "$.data[0].id"));
+        assert!(plain_open.contains("\"ada\""));
+
+        collapsed.insert("$.data".to_string());
+        let (plain_closed, _, paths_closed) = render_collapsible_json(&val, &collapsed, &theme);
+        assert!(plain_closed.contains("[ ... 2 items ]"));
+        assert!(!plain_closed.contains("\"ada\""));
+        assert!(paths_closed.iter().any(|p| p == "$.data"));
     }
 }

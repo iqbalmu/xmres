@@ -116,6 +116,106 @@ pub fn handle_modal_key(
                 }
             }
         }
+        ModalState::OpenApiExplorer {
+            spec_path,
+            editing_path,
+            endpoints,
+            selected,
+            filter,
+            filtering,
+            error,
+        } => {
+            if *editing_path {
+                match key.code {
+                    KeyCode::Esc => {
+                        if endpoints.is_empty() {
+                            state.modal = ModalState::None;
+                        } else {
+                            *editing_path = false;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let root = runtime.service.root();
+                        let p = std::path::PathBuf::from(spec_path.as_str().trim());
+                        let full = if p.is_absolute() { p } else { root.join(p) };
+                        match std::fs::read_to_string(&full)
+                            .map_err(|e| format!("{}: {e}", full.display()))
+                            .and_then(|raw| {
+                                xmres_core::openapi::import_openapi(&raw, "explorer")
+                                    .map_err(|e| e.to_string())
+                            }) {
+                            Ok(col) => {
+                                *endpoints = col.requests;
+                                *selected = 0;
+                                *error = None;
+                                *editing_path = false;
+                            }
+                            Err(e) => {
+                                *error = Some(e);
+                            }
+                        }
+                    }
+                    _ => apply_text_key(key, spec_path, false),
+                }
+            } else if *filtering {
+                match key.code {
+                    KeyCode::Esc => {
+                        *filtering = false;
+                        filter.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => *filtering = false,
+                    _ => {
+                        apply_text_key(key, filter, false);
+                        *selected = 0;
+                    }
+                }
+            } else {
+                let q = filter.as_str().trim().to_ascii_lowercase();
+                let filtered: Vec<usize> = endpoints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        q.is_empty()
+                            || r.name.to_ascii_lowercase().contains(&q)
+                            || r.url.to_ascii_lowercase().contains(&q)
+                            || r.method.as_str().to_ascii_lowercase().contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => state.modal = ModalState::None,
+                    KeyCode::Char('p') => *editing_path = true,
+                    KeyCode::Char('/') => *filtering = true,
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < filtered.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(&real_idx) = filtered.get(*selected)
+                            && let Some(req) = endpoints.get(real_idx).cloned()
+                        {
+                            let name = req.name.clone();
+                            let tab = state.tab_mut();
+                            tab.current_request = req.clone();
+                            tab.saved_snapshot = req;
+                            tab.sync_forms_from_request();
+                            tab.last_result = None;
+                            tab.invalidate_response_cache();
+                            state.modal = ModalState::None;
+                            state.focus = crate::state::FocusPane::Request;
+                            state.set_status(format!("Loaded OpenAPI endpoint `{name}`"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         ModalState::ConfirmDelete {
             collection_idx,
             request_idx,
@@ -352,9 +452,48 @@ fn handle_history_modal_key(
                 return Ok(());
             }
         }
+        KeyCode::Char('m') => {
+            if let Some(entry) = entries.get(selected) {
+                let is_same = state
+                    .pinned_history
+                    .as_ref()
+                    .is_some_and(|p| p.id == entry.id);
+                if is_same {
+                    state.pinned_history = None;
+                    state.set_status("Unpinned history entry A");
+                } else {
+                    let short_id = &entry.id[..8.min(entry.id.len())];
+                    state.pinned_history = Some(entry.clone());
+                    state.set_status(format!(
+                        "Pinned {short_id} as A (select B & press 'c' to compare)"
+                    ));
+                }
+            }
+        }
         KeyCode::Char('c') => {
             if let Some(entry) = entries.get(selected) {
-                if let Some(cur) = state.tab().last_result.as_ref().and_then(|r| r.response.as_ref()) {
+                if let Some(pinned) = state.pinned_history.as_ref() {
+                    let report = xmres_core::diff::compare_responses(
+                        pinned.status,
+                        pinned.duration_ms,
+                        pinned.size_bytes,
+                        &pinned.headers,
+                        pinned.body_preview.as_bytes(),
+                        entry.status,
+                        entry.duration_ms,
+                        entry.size_bytes,
+                        &entry.headers,
+                        entry.body_preview.as_bytes(),
+                    );
+                    let id_a = &pinned.id[..8.min(pinned.id.len())];
+                    let id_b = &entry.id[..8.min(entry.id.len())];
+                    state.modal = ModalState::ResponseCompare {
+                        title: format!("History {id_a} vs History {id_b}"),
+                        report,
+                        scroll: 0,
+                    };
+                    return Ok(());
+                } else if let Some(cur) = state.tab().last_result.as_ref().and_then(|r| r.response.as_ref()) {
                     let report = xmres_core::diff::compare_responses(
                         entry.status,
                         entry.duration_ms,
@@ -375,7 +514,7 @@ fn handle_history_modal_key(
                     };
                     return Ok(());
                 } else {
-                    state.set_status("No active response to compare against");
+                    state.set_status("Pin A with 'm' or send a request first to compare");
                 }
             }
         }

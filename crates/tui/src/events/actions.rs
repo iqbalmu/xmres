@@ -318,6 +318,46 @@ pub fn execute_action(
                 scroll: 0,
             };
         }
+        PaletteAction::OpenApiExplorer => {
+            let default_spec = state
+                .tab()
+                .project
+                .openapi_spec
+                .clone()
+                .unwrap_or_default();
+            let mut endpoints = Vec::new();
+            let mut error = None;
+            let mut editing_path = default_spec.trim().is_empty();
+            if !editing_path {
+                let p = std::path::PathBuf::from(default_spec.trim());
+                let full = if p.is_absolute() {
+                    p
+                } else {
+                    runtime.service.root().join(p)
+                };
+                match std::fs::read_to_string(&full)
+                    .map_err(|e| format!("{}: {e}", full.display()))
+                    .and_then(|raw| {
+                        xmres_core::openapi::import_openapi(&raw, "explorer")
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(col) => endpoints = col.requests,
+                    Err(e) => {
+                        error = Some(e);
+                        editing_path = true;
+                    }
+                }
+            }
+            state.modal = ModalState::OpenApiExplorer {
+                spec_path: TextBuffer::from_text(&default_spec),
+                editing_path,
+                endpoints,
+                selected: 0,
+                filter: TextBuffer::default(),
+                filtering: false,
+                error,
+            };
+        }
         PaletteAction::CompareResponse => {
             execute_action(PaletteAction::OpenHistory, terminal, state, client, runtime, tx)?;
         }

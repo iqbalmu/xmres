@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
 use xmres_core::{curl, format_bytes};
 use xmres_secrets::mask_secrets;
 
-use crate::json_hl::highlight_json;
+use crate::json_hl::{highlight_json, render_collapsible_json};
 use crate::state::{
     AppState, CachedResponseView, FocusPane, ResponseCacheKey, ResponseTab, WorkspaceTab,
 };
@@ -317,12 +317,24 @@ pub fn ensure_response_cache(tab: &mut WorkspaceTab, theme: &Theme) {
     } else {
         0
     };
+    let fold_fp = if tab.response_tab == ResponseTab::Body {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        tab.response_collapsed_paths.len().hash(&mut h);
+        for p in &tab.response_collapsed_paths {
+            p.hash(&mut h);
+        }
+        h.finish()
+    } else {
+        0
+    };
     let key = ResponseCacheKey {
         result_id: tab.last_result.as_ref().map(|r| r.id),
         response_tab: tab.response_tab,
         theme_kind: theme.kind,
         search_query: tab.response_search_query.clone(),
         curl_fingerprint: curl_fp,
+        fold_fingerprint: fold_fp,
     };
 
     if tab
@@ -334,7 +346,7 @@ pub fn ensure_response_cache(tab: &mut WorkspaceTab, theme: &Theme) {
     }
 
     let secret_refs: Vec<&str> = tab.last_secrets.iter().map(String::as_str).collect();
-    let (plain_text, base_lines) = build_base_response_content(tab, &secret_refs, theme);
+    let (plain_text, base_lines, line_paths) = build_base_response_content(tab, &secret_refs, theme);
 
     let (styled_lines, match_lines) = if !key.search_query.is_empty() {
         highlight_search_safe(base_lines, &key.search_query, theme)
@@ -347,6 +359,7 @@ pub fn ensure_response_cache(tab: &mut WorkspaceTab, theme: &Theme) {
         plain_text,
         styled_lines,
         match_lines,
+        line_paths,
     });
 }
 
@@ -382,8 +395,8 @@ fn build_base_response_content(
     tab: &WorkspaceTab,
     secret_refs: &[&str],
     theme: &Theme,
-) -> (String, Vec<Line<'static>>) {
-    match tab.response_tab {
+) -> (String, Vec<Line<'static>>, Vec<String>) {
+    let (plain, lines) = match tab.response_tab {
         ResponseTab::Curl => {
             let cmd = curl::to_curl_redacted(&tab.current_request, |s| {
                 mask_secrets(s, secret_refs)
@@ -419,7 +432,13 @@ fn build_base_response_content(
                         .collect();
                     (err.clone(), lines)
                 } else if let Some(resp) = &res.response {
-                    if let Some(pretty) = resp.pretty_json() {
+                    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                        return render_collapsible_json(
+                            &json_val,
+                            &tab.response_collapsed_paths,
+                            theme,
+                        );
+                    } else if let Some(pretty) = resp.pretty_json() {
                         let lines = highlight_json(&pretty, theme);
                         (pretty, lines)
                     } else {
@@ -575,7 +594,8 @@ fn build_base_response_content(
                 ))],
             ),
         },
-    }
+    };
+    (plain, lines, Vec::new())
 }
 
 /// Unicode-safe case-insensitive search highlighting across full line text
