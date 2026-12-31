@@ -5,6 +5,24 @@ All notable changes to `xmres` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- **Self-Update, Installer & Release Pipeline**
+  - Added `xmres update` (and `--check`) subcommand to check for and install the latest release.
+  - Added cross-platform `install.sh` one-liner installer (Linux/macOS with sha256 verification).
+  - Added GitHub Actions release workflow building binaries and checksums for `x86_64`/`aarch64` on Linux and macOS on `v*` tag push.
+- **TUI Demo & Sample Workspaces**
+  - Added VHS recording tape (`demo/demo.tape`), `demo/hero.gif`, and `## Demo` section in `README.md`.
+  - Added sample workspaces with local mock servers and specs: `examples/ecommerce-orders`, `examples/fintech-ledger`, and `examples/github-api`.
+
+### Changed
+
+- **Project Tab Shortcut & Keyboard Enhancement (`xmres-tui`)**
+  - Switched project tab switching shortcut from `Alt+1..9` to `Ctrl+1..9` (updated Help modal and `README.md`).
+  - Enabled Kitty keyboard enhancement flags (`DISAMBIGUATE_ESCAPE_CODES`) on supported terminals (such as Ghostty) with proper restore on exit, panic, and `$EDITOR` suspend.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
