@@ -1,0 +1,11 @@
+name: local
+variables:
+  base_url: http://127.0.0.1:8782
+  api_key: fk_local_tenant_alpha_998877
+  ops_user: ops_admin
+  ops_password: ops-secret-789
+  from_account_id: acc_operating_01
+  to_account_id: acc_reserve_02
+  idempotency_key: idem_fixed_demo_001
+  transfer_id: trf_seed_001
+secrets: {}

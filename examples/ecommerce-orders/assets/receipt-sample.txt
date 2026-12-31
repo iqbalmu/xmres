@@ -1,0 +1,5 @@
+Sample Receipt / Packing Slip
+Order Reference: ECOM-DEMO
+Generated for xmres multipart upload testing.
+Line 1: Mechanical Keyboard x1 - $129.00
+Line 2: USB-C Braided Cable x2 - $19.00

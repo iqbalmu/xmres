@@ -1,0 +1,10 @@
+name: ecommerce-orders
+version: "1"
+default_environment: local
+timeout_ms: 10000
+openapi_spec: specs/openapi-v1.yaml
+http:
+  cookie_jar: true
+  follow_redirects: true
+  max_redirects: 5
+  connect_timeout_ms: 5000

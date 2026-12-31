@@ -1,0 +1,15 @@
+name: staging
+variables:
+  base_url: http://127.0.0.1:8781
+  customer_email: customer@xmres.dev
+  customer_password: demo-password-123
+  admin_email: admin@xmres.dev
+  admin_password: admin-password-456
+  sample_product_id: prod_ms_02
+  sample_order_id: ord_seed_01
+  access_token: tok_demo_customer
+  refresh_token: rtok_demo_customer
+secrets:
+  admin_key:
+    source: env
+    key: XMRES_ECOM_ADMIN_KEY

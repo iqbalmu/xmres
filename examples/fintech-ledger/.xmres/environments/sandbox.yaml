@@ -1,0 +1,15 @@
+name: sandbox
+variables:
+  base_url: http://127.0.0.1:8782
+  ops_user: ops_admin
+  from_account_id: acc_operating_01
+  to_account_id: acc_reserve_02
+  idempotency_key: idem_sandbox_demo_001
+  transfer_id: trf_seed_001
+secrets:
+  api_key:
+    source: env
+    key: XMRES_FINTECH_API_KEY
+  ops_password:
+    source: env
+    key: XMRES_FINTECH_OPS_PASSWORD

@@ -1,0 +1,85 @@
+id: accounts
+name: Accounts & Ledger
+description: Account listing, nested ledger inspection, and Basic Auth admin reset
+requests:
+  - id: accounts.reset
+    name: Reset Ledger State (Basic Auth)
+    method: POST
+    url: "{{base_url}}/admin/reset"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: basic
+      username: "{{ops_user}}"
+      password: "{{ops_password}}"
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.reset == true
+
+  - id: accounts.health
+    name: Service Health Check
+    method: GET
+    url: "{{base_url}}/health"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.status == "ok"
+
+  - id: accounts.list
+    name: List Tenant Accounts (API Key)
+    method: GET
+    url: "{{base_url}}/accounts"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: api_key
+      key: X-API-Key
+      value: "{{api_key}}"
+      location: header
+    body:
+      type: none
+    extract:
+      operating_balance: "$.accounts[0].balance_cents"
+    tests:
+      - status == 200
+      - body.count == 2
+      - body.accounts.length == 2
+      - header.x-ratelimit-remaining exists
+
+  - id: accounts.ledger
+    name: Inspect Nested Account Ledger
+    method: GET
+    url: "{{base_url}}/accounts/{{from_account_id}}/ledger"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: api_key
+      key: X-API-Key
+      value: "{{api_key}}"
+      location: header
+    body:
+      type: none
+    extract:
+      available_cents: "$.summary.balances.available_cents"
+      last_trace_id: "$.entries[0].metadata.gateway.trace_id"
+    tests:
+      - status == 200
+      - body.account.owner.kyc.verified == true
+      - body.account.owner.kyc.tier == "tier_3"
+      - body.summary.balances.currency == "USD"
+      - body.entries.length > 0

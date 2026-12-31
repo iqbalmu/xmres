@@ -1,0 +1,18 @@
+id: repo-discovery
+name: Dynamic GitHub Repo Discovery Flow
+description: Searches for top repository matching search_query, extracts owner/repo, then fetches its metadata and recent commits.
+stop_on_failure: true
+steps:
+  - name: Search top repository
+    request: search.repos
+    extract:
+      owner: "$.items[0].owner.login"
+      repo: "$.items[0].name"
+
+  - name: Fetch top repository metadata
+    request: repos.get
+    when: "status == 200"
+
+  - name: Fetch recent commits for top repository
+    request: repos.commits
+    when: "status == 200"

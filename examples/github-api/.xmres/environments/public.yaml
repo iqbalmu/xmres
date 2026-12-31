@@ -1,0 +1,8 @@
+name: public
+variables:
+  base_url: https://api.github.com
+  owner: rust-lang
+  repo: rust
+  user: torvalds
+  search_query: ratatui
+secrets: {}

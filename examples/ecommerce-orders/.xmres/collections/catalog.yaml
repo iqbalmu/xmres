@@ -1,0 +1,82 @@
+id: catalog
+name: Product Catalog & Uploads
+description: Product listing, search, sorting, and multipart file upload
+requests:
+  - id: catalog.health
+    name: Service Health Check
+    method: GET
+    url: "{{base_url}}/health"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.status == "ok"
+      - body.service == "ecommerce-orders"
+
+  - id: catalog.list
+    name: List Products (Paginated)
+    method: GET
+    url: "{{base_url}}/products"
+    query:
+      - key: category
+        value: peripherals
+        enabled: true
+      - key: sort
+        value: price_asc
+        enabled: true
+      - key: page
+        value: "1"
+        enabled: true
+      - key: limit
+        value: "5"
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    extract:
+      first_product_id: "$.items[0].id"
+      total_products: "headers.x-total-count"
+    tests:
+      - status == 200
+      - body.items.length > 0
+      - body.pagination.page == 1
+      - header.x-total-count exists
+
+  - id: catalog.upload_attachment
+    name: Upload Product Attachment (Multipart)
+    method: POST
+    url: "{{base_url}}/products/{{sample_product_id}}/attachment"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: multipart
+      data:
+        - name: note
+          value: "Packing slip uploaded at {{$isoTimestamp}}"
+          is_file: false
+          enabled: true
+        - name: file
+          value: "assets/receipt-sample.txt"
+          is_file: true
+          content_type: "text/plain"
+          enabled: true
+    tests:
+      - status == 201
+      - body.attachment_id exists
+      - body.filename == "receipt-sample.txt"
+      - body.size_bytes > 0

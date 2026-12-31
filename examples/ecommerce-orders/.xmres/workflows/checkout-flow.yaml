@@ -1,0 +1,32 @@
+id: checkout-flow
+name: End-to-End Checkout Flow
+description: Resets server, logs in, lists products, creates an order, retries flaky payment, and verifies paid status.
+stop_on_failure: true
+steps:
+  - name: Reset server state
+    request: auth.reset
+
+  - name: Login as customer
+    request: auth.login
+    extract:
+      access_token: "$.access_token"
+      refresh_token: "$.refresh_token"
+
+  - name: Fetch peripherals catalog
+    request: catalog.list
+    extract:
+      sample_product_id: "$.items[0].id"
+
+  - name: Create order for first product
+    request: orders.create
+    extract:
+      sample_order_id: "$.order.id"
+
+  - name: Pay order (recovering from simulated 503s)
+    request: orders.pay_flaky
+
+  - name: Verify order is paid
+    request: orders.get
+    when: "status == 200"
+    tests:
+      - body.order.status == "paid"

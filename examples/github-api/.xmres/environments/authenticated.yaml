@@ -1,0 +1,11 @@
+name: authenticated
+variables:
+  base_url: https://api.github.com
+  owner: rust-lang
+  repo: rust
+  user: torvalds
+  search_query: ratatui
+secrets:
+  github_token:
+    source: env
+    key: GITHUB_TOKEN

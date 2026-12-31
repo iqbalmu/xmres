@@ -1,0 +1,126 @@
+openapi: "3.0.3"
+info:
+  title: E-Commerce & Order Fulfillment API
+  version: "2.0.0"
+  description: Evolved v2 spec with both non-breaking additions and intentional breaking changes for xmres diff.
+servers:
+  - url: http://127.0.0.1:8781
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, version]
+                properties:
+                  status: { type: string }
+                  service: { type: string }
+                  version: { type: string }
+                  timestamp: { type: string }
+  /auth/login:
+    post:
+      summary: Authenticate user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, refresh_token, token_type, expires_in, user]
+                properties:
+                  access_token: { type: string }
+                  refresh_token: { type: string }
+                  token_type: { type: string }
+                  expires_in: { type: integer }
+                  user:
+                    type: object
+                    required: [id, email, role]
+                    properties:
+                      id: { type: string }
+                      email: { type: string }
+                      role: { type: string }
+  /products:
+    get:
+      summary: List products
+      responses:
+        "200":
+          description: Paginated product list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, pagination]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, sku, name, category, price_cents, stock]
+                      properties:
+                        id: { type: string }
+                        sku: { type: string }
+                        name: { type: string }
+                        category: { type: string }
+                        # BREAKING: changed from integer to string
+                        price_cents: { type: string }
+                        stock: { type: integer }
+                  pagination:
+                    type: object
+                    required: [page, limit, total]
+                    properties:
+                      page: { type: integer }
+                      limit: { type: integer }
+                      total: { type: integer }
+  /orders:
+    post:
+      summary: Create a new order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              # BREAKING: newly required field coupon_code
+              required: [items, coupon_code]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [product_id, quantity]
+                    properties:
+                      product_id: { type: string }
+                      quantity: { type: integer }
+                coupon_code: { type: string }
+                shipping_address: { type: string }
+      responses:
+        "201":
+          description: Order created
+  # Non-breaking addition: new endpoint
+  /orders/{id}/timeline:
+    get:
+      summary: Get order fulfillment timeline
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Timeline events

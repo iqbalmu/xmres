@@ -1,0 +1,77 @@
+id: repos
+name: GitHub Repositories
+description: Public repository metadata, releases, and commits on GitHub REST API
+requests:
+  - id: repos.get
+    name: Get Repository Metadata
+    method: GET
+    url: "{{base_url}}/repos/{{owner}}/{{repo}}"
+    headers:
+      - key: Accept
+        value: application/vnd.github+json
+        enabled: true
+      - key: User-Agent
+        value: xmres-sample/0.2
+        enabled: true
+      - key: X-GitHub-Api-Version
+        value: "2022-11-28"
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    extract:
+      default_branch: "$.default_branch"
+      stargazers_count: "$.stargazers_count"
+      etag: "headers.etag"
+    tests:
+      - status == 200
+      - body.full_name == "{{owner}}/{{repo}}"
+      - body.stargazers_count > 0
+      - header.etag exists
+
+  - id: repos.releases_latest
+    name: Get Latest Release
+    method: GET
+    url: "{{base_url}}/repos/{{owner}}/{{repo}}/releases/latest"
+    headers:
+      - key: Accept
+        value: application/vnd.github+json
+        enabled: true
+      - key: User-Agent
+        value: xmres-sample/0.2
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    extract:
+      latest_tag: "$.tag_name"
+    tests:
+      - status == 200
+      - body.tag_name exists
+
+  - id: repos.commits
+    name: List Recent Commits
+    method: GET
+    url: "{{base_url}}/repos/{{owner}}/{{repo}}/commits"
+    query:
+      - key: per_page
+        value: "3"
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/vnd.github+json
+        enabled: true
+      - key: User-Agent
+        value: xmres-sample/0.2
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    extract:
+      latest_sha: "$.[0].sha"
+    tests:
+      - status == 200
+      - body.0.sha exists

@@ -1,0 +1,57 @@
+id: search
+name: GitHub Search & Users
+description: Search repositories and inspect public user profiles
+requests:
+  - id: search.repos
+    name: Search Repositories by Topic/Keyword
+    method: GET
+    url: "{{base_url}}/search/repositories"
+    query:
+      - key: q
+        value: "{{search_query}}"
+        enabled: true
+      - key: sort
+        value: stars
+        enabled: true
+      - key: per_page
+        value: "5"
+        enabled: true
+    headers:
+      - key: Accept
+        value: application/vnd.github+json
+        enabled: true
+      - key: User-Agent
+        value: xmres-sample/0.2
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    extract:
+      top_repo_full_name: "$.items[0].full_name"
+      owner: "$.items[0].owner.login"
+      repo: "$.items[0].name"
+    tests:
+      - status == 200
+      - body.total_count > 0
+      - body.items.length > 0
+
+  - id: search.user
+    name: Get Public User Profile
+    method: GET
+    url: "{{base_url}}/users/{{user}}"
+    headers:
+      - key: Accept
+        value: application/vnd.github+json
+        enabled: true
+      - key: User-Agent
+        value: xmres-sample/0.2
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.login == "{{user}}"
+      - body.public_repos > 0

@@ -1,0 +1,92 @@
+id: transfers
+name: Transfers & Webhooks
+description: Idempotent transfers, replay verification, and form-urlencoded webhook simulation
+requests:
+  - id: transfers.create
+    name: Create Idempotent Transfer
+    method: POST
+    url: "{{base_url}}/transfers"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: Idempotency-Key
+        value: "{{idempotency_key}}"
+        enabled: true
+    auth:
+      type: api_key
+      key: X-API-Key
+      value: "{{api_key}}"
+      location: header
+    body:
+      type: json
+      data: |-
+        {
+          "from_account_id": "{{from_account_id}}",
+          "to_account_id": "{{to_account_id}}",
+          "amount_cents": 25000,
+          "reference": "PAYROLL_BATCH_{{$timestamp}}"
+        }
+    extract:
+      transfer_id: "$.transfer.id"
+      replayed: "headers.x-idempotent-replayed"
+    tests:
+      - status == 201
+      - body.transfer.status == "settled"
+      - body.transfer.amount_cents == 25000
+
+  - id: transfers.replay
+    name: Replay Same Idempotency Key
+    method: POST
+    url: "{{base_url}}/transfers"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: Idempotency-Key
+        value: "{{idempotency_key}}"
+        enabled: true
+    auth:
+      type: api_key
+      key: X-API-Key
+      value: "{{api_key}}"
+      location: header
+    body:
+      type: json
+      data: |-
+        {
+          "from_account_id": "{{from_account_id}}",
+          "to_account_id": "{{to_account_id}}",
+          "amount_cents": 25000,
+          "reference": "PAYROLL_BATCH_REPLAY"
+        }
+    tests:
+      - status == 201
+      - header.x-idempotent-replayed == "true"
+
+  - id: transfers.webhook
+    name: Simulate Webhook Callback (Form URL Encoded)
+    method: POST
+    url: "{{base_url}}/webhooks/simulate"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: form_url_encoded
+      data:
+        - key: event
+          value: transfer.settled
+          enabled: true
+        - key: transfer_id
+          value: "{{transfer_id}}"
+          enabled: true
+        - key: timestamp
+          value: "{{$isoTimestamp}}"
+          enabled: true
+    tests:
+      - status == 202
+      - body.webhook_id exists
+      - body.payload.event == "transfer.settled"

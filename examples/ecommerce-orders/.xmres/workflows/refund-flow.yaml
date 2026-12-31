@@ -1,0 +1,29 @@
+id: refund-flow
+name: End-to-End Order & Refund Flow
+description: Logs in, creates an order, pays it, refunds it with admin key, and verifies refunded state.
+stop_on_failure: true
+steps:
+  - name: Reset server state
+    request: auth.reset
+
+  - name: Login as customer
+    request: auth.login
+    extract:
+      access_token: "$.access_token"
+
+  - name: Create order
+    request: orders.create
+    extract:
+      sample_order_id: "$.order.id"
+
+  - name: Pay order
+    request: orders.pay_flaky
+
+  - name: Refund order as admin
+    request: orders.refund
+    when: "status == 200"
+
+  - name: Verify order is refunded
+    request: orders.get
+    tests:
+      - body.order.status == "refunded"

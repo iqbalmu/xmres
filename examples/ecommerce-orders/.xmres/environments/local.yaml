@@ -1,0 +1,13 @@
+name: local
+variables:
+  base_url: http://127.0.0.1:8781
+  customer_email: customer@xmres.dev
+  customer_password: demo-password-123
+  admin_email: admin@xmres.dev
+  admin_password: admin-password-456
+  admin_key: xmres-admin-secret
+  sample_product_id: prod_kb_01
+  sample_order_id: ord_seed_01
+  access_token: tok_demo_customer
+  refresh_token: rtok_demo_customer
+secrets: {}

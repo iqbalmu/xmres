@@ -1,0 +1,24 @@
+id: transfer-flow
+name: Idempotent Transfer & Ledger Verification Flow
+description: Resets ledger, executes a fresh transfer with $uuid idempotency key, verifies replay, checks nested ledger, and fires webhook.
+stop_on_failure: true
+steps:
+  - name: Reset ledger state
+    request: accounts.reset
+
+  - name: Execute fresh transfer with UUID idempotency key
+    request: transfers.create
+    variables:
+      idempotency_key: "{{$uuid}}"
+    extract:
+      transfer_id: "$.transfer.id"
+
+  - name: Verify updated operating ledger
+    request: accounts.ledger
+    tests:
+      - body.summary.balances.available_cents == 475000
+      - body.entries.length == 2
+
+  - name: Emit transfer.settled webhook
+    request: transfers.webhook
+    when: "status == 200"

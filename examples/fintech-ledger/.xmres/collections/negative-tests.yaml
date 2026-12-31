@@ -1,0 +1,34 @@
+id: negative-tests
+name: Negative & Drift Tests (Intentional Failures)
+description: Intentionally failing assertions and OpenAPI contract drift to showcase xmres error/JUnit/validate reporting
+requests:
+  - id: negative.unauthorized_expected_200
+    name: Unauthenticated Call Asserting 200 (Intentional Fail)
+    method: GET
+    url: "{{base_url}}/accounts"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+
+  - id: negative.contract_drift
+    name: Contract Drift Endpoint (balance_cents string vs integer)
+    method: GET
+    url: "{{base_url}}/accounts/acc_drift"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.account.id == "acc_drift"

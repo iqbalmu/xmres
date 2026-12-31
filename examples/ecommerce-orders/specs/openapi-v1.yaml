@@ -1,0 +1,324 @@
+openapi: "3.0.3"
+info:
+  title: E-Commerce & Order Fulfillment API
+  version: "1.0.0"
+  description: Mock API for exercising xmres auth, cookies, multipart uploads, retries, workflows, and OpenAPI contract validation.
+servers:
+  - url: http://127.0.0.1:8781
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Service healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, version]
+                properties:
+                  status: { type: string }
+                  service: { type: string }
+                  version: { type: string }
+                  timestamp: { type: string }
+  /admin/reset:
+    post:
+      summary: Reset in-memory state
+      responses:
+        "200":
+          description: State reset
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset]
+                properties:
+                  reset: { type: boolean }
+                  timestamp: { type: string }
+  /auth/login:
+    post:
+      summary: Authenticate user and issue JWT + session cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, refresh_token, token_type, expires_in, user]
+                properties:
+                  access_token: { type: string }
+                  refresh_token: { type: string }
+                  token_type: { type: string }
+                  expires_in: { type: integer }
+                  user:
+                    type: object
+                    required: [id, email, role]
+                    properties:
+                      id: { type: string }
+                      email: { type: string }
+                      role: { type: string }
+                      name: { type: string }
+        "401":
+          description: Invalid credentials
+  /auth/refresh:
+    post:
+      summary: Refresh access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200":
+          description: New access token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string }
+                  expires_in: { type: integer }
+  /auth/me:
+    get:
+      summary: Get authenticated user profile
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties:
+                  user:
+                    type: object
+                    required: [id, email, role]
+                    properties:
+                      id: { type: string }
+                      email: { type: string }
+                      role: { type: string }
+                      name: { type: string }
+  /products:
+    get:
+      summary: List products with filtering and pagination
+      parameters:
+        - name: category
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: sort
+          in: query
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer }
+        - name: limit
+          in: query
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Paginated product list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, pagination]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, sku, name, category, price_cents, stock]
+                      properties:
+                        id: { type: string }
+                        sku: { type: string }
+                        name: { type: string }
+                        category: { type: string }
+                        price_cents: { type: integer }
+                        stock: { type: integer }
+                  pagination:
+                    type: object
+                    required: [page, limit, total]
+                    properties:
+                      page: { type: integer }
+                      limit: { type: integer }
+                      total: { type: integer }
+  /products/{id}/attachment:
+    post:
+      summary: Upload product attachment via multipart/form-data
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Attachment uploaded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [attachment_id, product_id, filename, size_bytes]
+                properties:
+                  attachment_id: { type: string }
+                  product_id: { type: string }
+                  filename: { type: string }
+                  content_type: { type: string }
+                  size_bytes: { type: integer }
+                  note: { type: string }
+                  uploaded_at: { type: string }
+  /orders:
+    post:
+      summary: Create a new order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [product_id, quantity]
+                    properties:
+                      product_id: { type: string }
+                      quantity: { type: integer }
+                shipping_address: { type: string }
+                note: { type: string }
+      responses:
+        "201":
+          description: Order created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [order]
+                properties:
+                  order:
+                    $ref: "#/components/schemas/Order"
+  /orders/latest:
+    get:
+      summary: Redirect (302) to the latest order
+      responses:
+        "200":
+          description: Redirected order details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [order]
+                properties:
+                  order:
+                    $ref: "#/components/schemas/Order"
+        "302":
+          description: Redirect to /orders/{id}
+  /orders/{id}:
+    get:
+      summary: Fetch an order by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Order details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [order]
+                properties:
+                  order:
+                    $ref: "#/components/schemas/Order"
+  /orders/{id}/pay:
+    post:
+      summary: Pay an order (supports flaky simulation for retry testing)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Payment succeeded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payment_id, order_id, status, attempt]
+                properties:
+                  payment_id: { type: string }
+                  order_id: { type: string }
+                  status: { type: string }
+                  attempt: { type: integer }
+  /orders/{id}/refund:
+    post:
+      summary: Refund a paid order (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Order refunded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [refund_id, order_id, status]
+                properties:
+                  refund_id: { type: string }
+                  order_id: { type: string }
+                  status: { type: string }
+components:
+  schemas:
+    Order:
+      type: object
+      required: [id, user_id, status, items, total_cents]
+      properties:
+        id: { type: string }
+        user_id: { type: string }
+        status: { type: string }
+        items:
+          type: array
+          items:
+            type: object
+            required: [product_id, quantity, unit_price_cents, line_total_cents]
+            properties:
+              product_id: { type: string }
+              sku: { type: string }
+              name: { type: string }
+              quantity: { type: integer }
+              unit_price_cents: { type: integer }
+              line_total_cents: { type: integer }
+        total_cents: { type: integer }
+        shipping_address: { type: string }
+        note: { type: string }
+        created_at: { type: string }
+        paid_at: { type: string, nullable: true }
+        refunded_at: { type: string, nullable: true }

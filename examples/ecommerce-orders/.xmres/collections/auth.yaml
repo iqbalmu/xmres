@@ -1,0 +1,89 @@
+id: auth
+name: Authentication & Session
+description: Login, token refresh, cookie session, and server reset endpoints
+requests:
+  - id: auth.reset
+    name: Reset Server State
+    method: POST
+    url: "{{base_url}}/admin/reset"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.reset == true
+
+  - id: auth.login
+    name: Login (JWT + Session Cookie)
+    method: POST
+    url: "{{base_url}}/auth/login"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: json
+      data: |-
+        {
+          "email": "{{customer_email}}",
+          "password": "{{customer_password}}"
+        }
+    extract:
+      access_token: "$.access_token"
+      refresh_token: "$.refresh_token"
+      session_cookie: "cookie.sid"
+      request_id: "headers.x-request-id"
+    tests:
+      - status == 200
+      - response.time < 2000ms
+      - body.access_token exists
+      - body.refresh_token exists
+      - body.user.email == "{{customer_email}}"
+
+  - id: auth.me
+    name: Get Current User Profile
+    method: GET
+    url: "{{base_url}}/auth/me"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.user.id exists
+      - body.user.role == "customer"
+
+  - id: auth.refresh
+    name: Refresh Access Token
+    method: POST
+    url: "{{base_url}}/auth/refresh"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: none
+    body:
+      type: json
+      data: |-
+        {
+          "refresh_token": "{{refresh_token}}"
+        }
+    extract:
+      access_token: "$.access_token"
+    tests:
+      - status == 200
+      - body.access_token exists
+      - body.token_type == "Bearer"

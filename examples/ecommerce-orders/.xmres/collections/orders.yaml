@@ -1,0 +1,120 @@
+id: orders
+name: Orders & Fulfillment
+description: Order creation, 302 redirect following, flaky payment retries, and admin refunds
+requests:
+  - id: orders.create
+    name: Create Order
+    method: POST
+    url: "{{base_url}}/orders"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: X-Idempotency-Key
+        value: "{{$uuid}}"
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: json
+      data: |-
+        {
+          "items": [
+            {
+              "product_id": "{{sample_product_id}}",
+              "quantity": 2
+            }
+          ],
+          "shipping_address": "Jl. Sudirman No. 42, Jakarta",
+          "note": "Created at {{$isoTimestamp}} (ref {{$randomHex}})"
+        }
+    extract:
+      created_order_id: "$.order.id"
+      order_location: "headers.location"
+    tests:
+      - status == 201
+      - body.order.id exists
+      - body.order.status == "pending"
+      - body.order.total_cents > 0
+
+  - id: orders.get
+    name: Get Order Details
+    method: GET
+    url: "{{base_url}}/orders/{{sample_order_id}}"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.order.id == "{{sample_order_id}}"
+
+  - id: orders.latest
+    name: Get Latest Order (Follows 302 Redirect)
+    method: GET
+    url: "{{base_url}}/orders/latest"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.order.id exists
+
+  - id: orders.pay_flaky
+    name: Pay Order (Flaky 503 with Retry Policy)
+    method: POST
+    url: "{{base_url}}/orders/{{sample_order_id}}/pay"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: X-Simulate-Flaky
+        value: "true"
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: none
+    retry:
+      attempts: 4
+      backoff: fixed
+      base_delay_ms: 80
+      retry_on: [503, 429]
+      retry_on_network_error: true
+    tests:
+      - status == 200
+      - body.status == "paid"
+      - body.attempt == 3
+
+  - id: orders.refund
+    name: Refund Paid Order (Admin Key)
+    method: POST
+    url: "{{base_url}}/orders/{{sample_order_id}}/refund"
+    headers:
+      - key: Accept
+        value: application/json
+        enabled: true
+      - key: X-Admin-Key
+        value: "{{admin_key}}"
+        enabled: true
+    auth:
+      type: bearer
+      token: "{{access_token}}"
+    body:
+      type: none
+    tests:
+      - status == 200
+      - body.status == "refunded"
