@@ -11,12 +11,13 @@ pub mod views;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event,
+    Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -35,11 +36,36 @@ use crate::events::{handle_key, handle_paste};
 use crate::state::AppState;
 use crate::theme::ThemeKind;
 
+static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_keyboard_enhancement_active() -> bool {
+    KEYBOARD_ENHANCEMENT_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn push_keyboard_enhancement(writer: &mut impl io::Write) -> io::Result<()> {
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        execute!(
+            writer,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub(crate) fn pop_keyboard_enhancement(writer: &mut impl io::Write) -> io::Result<()> {
+    if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::Relaxed) {
+        execute!(writer, PopKeyboardEnhancementFlags)?;
+    }
+    Ok(())
+}
+
 fn install_terminal_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
+        let _ = pop_keyboard_enhancement(&mut stdout);
         let _ = execute!(
             stdout,
             LeaveAlternateScreen,
@@ -127,11 +153,13 @@ pub async fn run(initial_path: Option<PathBuf>) -> Result<()> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    let _ = push_keyboard_enhancement(&mut stdout);
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_event_loop(&mut terminal, &mut state, &client, &mut runtime).await;
 
+    let _ = pop_keyboard_enhancement(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),

@@ -176,8 +176,8 @@ pub fn handle_key(
         return handle_modal_key(key, terminal, state, client, runtime, tx);
     }
 
-    // Alt+1..9 tab switching (commits active edit cell first so nothing is lost!)
-    if key.modifiers.contains(KeyModifiers::ALT)
+    // Ctrl+1..9 tab switching (commits active edit cell first so nothing is lost!)
+    if key.modifiers.contains(KeyModifiers::CONTROL)
         && let KeyCode::Char(c) = key.code
         && let Some(digit) = c.to_digit(10)
         && (1..=9).contains(&digit)

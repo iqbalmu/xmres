@@ -1446,7 +1446,7 @@ fn draw_help_modal(frame: &mut Frame, scroll: u16, theme: &Theme) {
         Line::from("  y / c             Copy Response/cURL to clipboard / View masked cURL"),
         Line::from("  H                 Open Execution History viewer (inspect & replay)"),
         Line::from("  T                 Cycle Theme (Dark / Light / ANSI / NoColor)"),
-        Line::from("  o / [ / ] / Alt#  Open Project / Switch open Project tabs"),
+        Line::from("  o / [ / ] / Ctrl# Open Project / Switch open Project tabs"),
         Line::from("  Ctrl+W (Normal)   Close active Project tab"),
         Line::from("  n / s / Ctrl+S    New Request / Save Request"),
         Line::from("  R / d             Rename / Delete selected Request in Collections"),

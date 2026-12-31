@@ -481,6 +481,8 @@ pub fn execute_action(
                 )
             };
 
+            let restore_kbd = crate::is_keyboard_enhancement_active();
+            let _ = crate::pop_keyboard_enhancement(term.backend_mut());
             disable_raw_mode()?;
             execute!(
                 term.backend_mut(),
@@ -496,6 +498,9 @@ pub fn execute_action(
                 EnableMouseCapture,
                 EnableBracketedPaste
             )?;
+            if restore_kbd {
+                let _ = crate::push_keyboard_enhancement(term.backend_mut());
+            }
             term.clear()?;
 
             match edited {

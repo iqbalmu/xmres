@@ -95,7 +95,7 @@ xmres history --clear
 | `/` | Filter Collections (in sidebar) or Search Response (in response pane) |
 | `y` / `c` / `H` | Copy Response/cURL to clipboard / View masked cURL / Execution History |
 | `T` / `z` / `\` | Cycle Theme (`Dark`/`Light`/`ANSI`/`NoColor`) / Zoom pane / Toggle sidebar |
-| `o` / `[` `]` / `Alt+1..9` | Open Project / Switch open Project tabs (`Ctrl+W` in Normal closes tab) |
+| `o` / `[` `]` / `Ctrl+1..9` | Open Project / Switch open Project tabs (`Ctrl+W` in Normal closes tab) |
 | `s` / `Ctrl+S` | Save current request |
 | `n` / `R` / `d` | New request / Rename / Delete selected request |
 | `Enter` / `Space` / `Y` | Collapse/expand JSON node or copy JSONPath (in Response `Body`) |
