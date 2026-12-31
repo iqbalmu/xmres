@@ -2,6 +2,18 @@
 
 A fast, keyboard-first API engineering toolkit for exploring, testing, debugging, and automating HTTP APIs from the terminal.
 
+```bash
+xmres init                              # initialize .xmres/ in your repo
+xmres                                   # launch the interactive TUI
+xmres test --env local --format junit   # run assertions in CI
+```
+
+## Demo
+
+![xmres TUI demo](demo/hero.gif)
+
+*Direct capture of the terminal UI running against the bundled mock server in [examples/ecommerce-orders](examples/ecommerce-orders): navigating collections, sending `POST /auth/login` with passing assertions (`✓`), filtering requests with `/`, running `GET /products`, browsing linked endpoints in the OpenAPI Explorer (`Ctrl+P`), and inspecting execution history (`H`).*
+
 ## Requirements
 
 - Rust toolchain **1.85+** (Rust Edition 2024)
